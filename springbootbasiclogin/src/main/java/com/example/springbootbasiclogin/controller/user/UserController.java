@@ -34,17 +34,45 @@ public class UserController {
     @GetMapping("/all")
     @Authenticated(roles = {"ADMIN"})
     public Flux<UserResponse> findAll(
+            @RequestParam(required = false) String q,
             @RequestParam(defaultValue = "0") int page,
             @RequestParam(defaultValue = "50") int size
     ) {
-        return userService.findAll(page, size).map(UserResponse::from);
+        return userService.findAll(q, page, size);
+    }
+
+    @GetMapping("/me")
+    @Authenticated(roles = {"USER", "ADMIN"})
+    public Mono<BaseResponse<UserResponse>> getCurrentUser(Principal principal) {
+        return userService.getCurrentUser(principal)
+                .map(BaseResponse::success);
+    }
+
+    @PutMapping("/me")
+    @Authenticated(roles = {"USER", "ADMIN"})
+    public Mono<BaseResponse<UserResponse>> updateCurrentUser(
+            @RequestBody @Valid UserProfileUpdateRequest updateRequest,
+            Principal principal
+    ) {
+        return userService.updateCurrentUser(updateRequest, principal)
+                .map(BaseResponse::success);
+    }
+
+    @PutMapping("/me/change-password")
+    @Authenticated(roles = {"USER", "ADMIN"})
+    public Mono<BaseResponse<String>> changeCurrentPassword(
+            @RequestBody @Valid ChangePasswordRequest passwordRequest,
+            Principal principal
+    ) {
+        return userService.changeCurrentPassword(passwordRequest, principal)
+                .map(BaseResponse::success);
     }
 
     @GetMapping
     @Authenticated(roles = {"USER", "ADMIN"})
     public Mono<BaseResponse<UserResponse>> getUser(@RequestParam int userId, Principal principal) {
         return userService.findByIdAuthorized(userId, principal)
-                .map(user -> BaseResponse.success(UserResponse.from(user)));
+                .map(BaseResponse::success);
     }
 
     @PutMapping("/update")
@@ -55,7 +83,7 @@ public class UserController {
             Principal principal
     ) {
         return userService.updateProfile(userId, updateRequest, principal)
-                .map(user -> BaseResponse.success(UserResponse.from(user)));
+                .map(BaseResponse::success);
     }
 
     @PutMapping("/change-password")

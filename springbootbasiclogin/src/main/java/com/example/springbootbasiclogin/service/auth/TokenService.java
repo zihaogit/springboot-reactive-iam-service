@@ -41,8 +41,8 @@ public class TokenService {
     private final ReactiveRedisTemplate<String, String> redisTemplate;
 
     public TokenResponse buildTokenResponse(Users user, List<String> roles) {
-        String accessToken = jwtService.generateAccessToken(user.getUsername(), user.getEmail(), roles);
-        String refreshToken = jwtService.generateRefreshToken(user.getUsername());
+        String accessToken = jwtService.generateAccessToken(user, roles);
+        String refreshToken = jwtService.generateRefreshToken(user);
         long expiresIn = applicationProperties.getAuth().getJwt().getAccessTokenTtl().toSeconds();
 
         return TokenResponse.builder()
@@ -54,8 +54,9 @@ public class TokenService {
                 .build();
     }
 
-    public Mono<TokenResponse> generateTokensForUser(String username) {
-        return userRepository.findByUsername(username)
+    public Mono<TokenResponse> generateTokensForUser(String subjectOrUsername) {
+        return userRepository.findByFusionAuthUserId(subjectOrUsername)
+                .switchIfEmpty(userRepository.findByUsername(subjectOrUsername))
                 .switchIfEmpty(Mono.error(new CustomException(AuthResponseCode.AUTH_000110_USER_NOT_REGISTERED)))
                 .flatMap(user -> {
                     if (!user.isVerified()) {
@@ -78,17 +79,17 @@ public class TokenService {
                     if (!jwtService.isTokenType(claims, "REFRESH")) {
                         return Mono.error(new CustomException(AuthResponseCode.AUTH_000115_INVALID_REFRESH_TOKEN));
                     }
-                    String username = claims.getSubject();
-                    Instant issuedAt = claims.getIssuedAt() != null ? claims.getIssuedAt().toInstant() : null;
-                    return isTokenRevoked(request.getRefreshToken(), username, issuedAt)
+                    String subject = claims.getSubject();
+                    Instant issuedAt = JwtService.extractIssuedAt(claims);
+                    return isTokenRevoked(request.getRefreshToken(), subject, issuedAt)
                             .flatMap(revoked -> {
                                 if (Boolean.TRUE.equals(revoked)) {
-                                    log.warn("Attempt to use revoked refresh token for user '{}'", SanitizeUtil.forLog(username));
+                                    log.warn("Attempt to use revoked refresh token for subject '{}'", SanitizeUtil.forLog(subject));
                                     return Mono.error(new CustomException(AuthResponseCode.AUTH_000115_INVALID_REFRESH_TOKEN));
                                 }
                                 Duration ttl = applicationProperties.getAuth().getJwt().getRefreshTokenTtl();
                                 return revokeToken(request.getRefreshToken(), ttl)
-                                        .then(generateTokensForUser(username));
+                                        .then(generateTokensForUser(subject));
                             });
                 });
     }
@@ -98,16 +99,26 @@ public class TokenService {
         return redisTemplate.opsForValue().set(tokenKey, "1", ttl).then();
     }
 
-    public Mono<Void> revokeUserTokens(String username) {
-        String userKey = REVOKED_USER_PREFIX + username.toLowerCase(Locale.ROOT).trim();
+    public Mono<Void> revokeUserTokens(Users user) {
+        if (user == null) {
+            return Mono.empty();
+        }
+        return revokeUserTokens(JwtService.resolveSubject(user));
+    }
+
+    public Mono<Void> revokeUserTokens(String subjectOrUsername) {
+        if (subjectOrUsername == null || subjectOrUsername.isBlank()) {
+            return Mono.empty();
+        }
+        String userKey = REVOKED_USER_PREFIX + subjectOrUsername.toLowerCase(Locale.ROOT).trim();
         long now = Instant.now().toEpochMilli();
         Duration maxTtl = applicationProperties.getAuth().getJwt().getRefreshTokenTtl();
         return redisTemplate.opsForValue().set(userKey, String.valueOf(now), maxTtl).then();
     }
 
-    public Mono<Boolean> isTokenRevoked(String token, String username, Instant issuedAt) {
+    public Mono<Boolean> isTokenRevoked(String token, String subject, Instant issuedAt) {
         String tokenKey = REVOKED_TOKEN_PREFIX + hashToken(token);
-        String userKey = REVOKED_USER_PREFIX + username.toLowerCase(Locale.ROOT).trim();
+        String userKey = REVOKED_USER_PREFIX + subject.toLowerCase(Locale.ROOT).trim();
 
         return redisTemplate.hasKey(tokenKey)
                 .flatMap(tokenRevoked -> {
@@ -120,7 +131,7 @@ public class TokenService {
                                     long cutoff = Long.parseLong(cutoffStr);
                                     return issuedAt != null && issuedAt.toEpochMilli() <= cutoff;
                                 } catch (NumberFormatException e) {
-                                    log.debug("Non-numeric revocation cutoff for user '{}', treating as not revoked", SanitizeUtil.forLog(username));
+                                    log.debug("Non-numeric revocation cutoff for subject '{}', treating as not revoked", SanitizeUtil.forLog(subject));
                                     return false;
                                 }
                             })

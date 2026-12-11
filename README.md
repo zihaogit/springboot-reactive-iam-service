@@ -26,17 +26,24 @@ A production-ready reactive authentication and IAM microservice built with Sprin
 | Method | Endpoint | Description | Access |
 | :--- | :--- | :--- | :--- |
 | `POST` | `/auths/register` | Register new user account | Public |
-| `POST` | `/auths/verify-email` | Verify registration OTP code | Public |
+| `GET` | `/auths/verify-email` | Verify registration OTP code | Public |
 | `POST` | `/auths/login` | Authenticate with credentials | Public |
+| `POST` | `/auths/logout` | Revoke active access token in Redis | `USER` or `ADMIN` |
 | `POST` | `/auths/refresh` | Refresh expired JWT access token | Public |
 | `POST` | `/auths/fp` | Request forgot password OTP | Public |
 | `POST` | `/auths/reset-password` | Reset password using verified OTP | Public |
-| `POST` | `/auths/social/login` | Initiate social login provider redirect | Public |
-| `POST` | `/auths/social/callback` | Handle OAuth2/OIDC social callback | Public |
-| `POST` | `/webhooks/fusionauth` | Ingest FusionAuth event webhooks | Signature Verified |
-| `GET` | `/users?userId={id}` | Get user by ID | `USER` or `ADMIN` |
-| `PUT` | `/users/update?userId={id}` | Update user details | `USER` or `ADMIN` |
-| `DELETE` | `/users?userId={id}` | Delete user | `ADMIN` |
+| `GET` | `/auths/social/login` | Initiate social login provider redirect | Public |
+| `GET` | `/auths/social/url` | Return social provider authorize URL + state | Public |
+| `GET`/`POST` | `/auths/social/callback` | Handle OAuth2/OIDC social callback | Public |
+| `POST` | `/webhooks/fusionauth` | Ingest FusionAuth event webhooks (buffered to Kafka when enabled) | Signature Verified |
+| `GET` | `/users/me` | Get current authenticated user's profile (hydrated from FusionAuth) | `USER` or `ADMIN` |
+| `PUT` | `/users/me` | Update current user's profile in FusionAuth | `USER` or `ADMIN` |
+| `PUT` | `/users/me/change-password` | Change current user's password in FusionAuth | `USER` or `ADMIN` |
+| `GET` | `/users/all` | Search/list users (`?q=&page=&size=`) via FusionAuth SoT | `ADMIN` |
+| `GET` | `/users?userId={id}` | Get user by ID (hydrated from FusionAuth) | `USER` or `ADMIN` |
+| `PUT` | `/users/update?userId={id}` | Update user details in FusionAuth | `USER` or `ADMIN` |
+| `PUT` | `/users/change-password?userId={id}` | Change user password in FusionAuth | `USER` or `ADMIN` |
+| `DELETE` | `/users?userId={id}` | Delete user from FusionAuth & local DB | `ADMIN` |
 | `POST` | `/api/users` | Single user load (synchronous / reactive) | Public / User |
 | `POST` | `/api/users/bulk` | Bulk user load with envelope pattern & async UUID | `ADMIN` (`ROLE_ADMIN`) |
 | `GET` | `/api/jobs/{jobId}` | Poll bulk job execution status & row-level error details | `ADMIN` (`ROLE_ADMIN`) |
@@ -49,10 +56,11 @@ Automated database maintenance and cleanup tasks are managed via **Kubernetes Cr
 
 | CronJob Name | Schedule | Target | Description |
 | :--- | :--- | :--- | :--- |
-| `cleanup-expired-otps` | Daily at 02:00 AM | `verification_otp` | Deletes expired verification OTPs & tokens older than 24h |
+| `cleanup-expired-otps` | Daily at 02:00 AM | Redis TTL | No-op health check endpoint (OTPs & reset tokens expire automatically via Redis TTL) |
 | `purge-webhook-events` | Weekly (Sun 03:00 AM) | `processed_webhook_events` | Purges idempotency webhook records older than 30 days |
-| `cleanup-unverified-users` | Weekly (Sun 04:00 AM) | `users` | Prunes abandoned unverified accounts without active OTPs |
+| `cleanup-unverified-users` | Weekly (Sun 04:00 AM) | `FusionAuth + users` | Prunes abandoned unverified accounts older than 7 days in FusionAuth & PostgreSQL |
 | `cleanup-stuck-bulk-jobs` | Every 15 minutes | `bulk_jobs` | Sweeper/Reaper marking orphaned jobs stuck in `PROCESSING` (>30m) as `FAILED` |
+| `reconcile-ciam-users` | Every 15 minutes | `FusionAuth -> users` | Drift reconciliation syncing recent FusionAuth changes & revocations to PostgreSQL/Redis |
 
 ---
 
@@ -99,8 +107,8 @@ docker compose up -d
 ## 📮 Postman Collection & Smoke Testing Guide
 
 The repository includes a ready-to-run Postman collection and local environment under the `postman/` directory:
-- **Collection**: [Springboot-BasicAuth-Webflux.postman_collection.json](file:///C:/Users/Laggerbomb/OneDrive/Documents/Default%20Project/Springboot-BasicAuth-Webflux/postman/Springboot-BasicAuth-Webflux.postman_collection.json)
-- **Environment**: [Local.postman_environment.json](file:///C:/Users/Laggerbomb/OneDrive/Documents/Default%20Project/Springboot-BasicAuth-Webflux/postman/Local.postman_environment.json)
+- **Collection**: [Springboot-BasicAuth-Webflux.postman_collection.json](postman/Springboot-BasicAuth-Webflux.postman_collection.json)
+- **Environment**: [Local.postman_environment.json](postman/Local.postman_environment.json)
 
 ### Collection Structure
 
@@ -126,7 +134,7 @@ The repository includes a ready-to-run Postman collection and local environment 
   ```
 
 #### 2. Bulk Load Verification (Asynchronous UUID + Kafka Lane)
-- **Request**: Send `Submit Bulk Job` (`POST /api/users/bulk`) with Basic Auth (`admin` / `admin12345`).
+- **Request**: Send `Submit Bulk Job` (`POST /api/users/bulk`) with Admin Bearer JWT (or Basic Auth).
 - **Expectation**: `202 Accepted` with payload:
   ```json
   {
@@ -137,7 +145,7 @@ The repository includes a ready-to-run Postman collection and local environment 
 - **Kafka Verification**:
   - Open **Kafka-UI** at [http://localhost:8085](http://localhost:8085).
   - Open topic `bulk-jobs`: inspect message containing the payload envelope.
-  - Consumer group `bulk-jobs-group` will process the records and commit offset.
+  - Consumer group `bulk-job-group` will process the records and commit offset.
 - **Poll Status**: Send `Get Job Status` (`GET /api/jobs/{{jobId}}`):
   - Returns `status: "COMPLETED"`, `totalRecords: 3`, `successCount: 3`, `failCount: 0`.
 - **DB Verification**:

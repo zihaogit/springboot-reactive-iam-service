@@ -37,9 +37,20 @@ public class KafkaConfig {
     @Value("${app.kafka.topics.bulk-jobs:bulk-jobs}")
     private String bulkJobsTopic;
 
+    @Value("${app.kafka.topics.fusionauth-events:fusionauth-events}")
+    private String fusionAuthEventsTopic;
+
     @Bean
     public NewTopic bulkJobsTopic() {
         return TopicBuilder.name(bulkJobsTopic)
+                .partitions(3)
+                .replicas(1)
+                .build();
+    }
+
+    @Bean
+    public NewTopic fusionAuthEventsTopic() {
+        return TopicBuilder.name(fusionAuthEventsTopic)
                 .partitions(3)
                 .replicas(1)
                 .build();
@@ -69,14 +80,13 @@ public class KafkaConfig {
         props.put(ConsumerConfig.AUTO_OFFSET_RESET_CONFIG, "earliest");
         props.put(ConsumerConfig.KEY_DESERIALIZER_CLASS_CONFIG, StringDeserializer.class);
         props.put(ConsumerConfig.VALUE_DESERIALIZER_CLASS_CONFIG, JsonDeserializer.class);
-        props.put(JsonDeserializer.TRUSTED_PACKAGES, "*");
+        props.put(JsonDeserializer.TRUSTED_PACKAGES, "com.example.springbootbasiclogin.*,java.util.*,java.lang.*");
         return new DefaultKafkaConsumerFactory<>(props);
     }
 
     @Bean
     public ConcurrentKafkaListenerContainerFactory<String, Object> kafkaListenerContainerFactory() {
-        ConcurrentKafkaListenerContainerFactory<String, Object> factory =
-                new ConcurrentKafkaListenerContainerFactory<>();
+        ConcurrentKafkaListenerContainerFactory<String, Object> factory = new ConcurrentKafkaListenerContainerFactory<>();
         factory.setConsumerFactory(consumerFactory());
         return factory;
     }

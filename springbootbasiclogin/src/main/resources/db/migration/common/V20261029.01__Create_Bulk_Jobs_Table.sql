@@ -34,9 +34,9 @@ DO
 $do$
 BEGIN
    IF EXISTS (SELECT FROM pg_catalog.pg_roles WHERE rolname = 'app_user') THEN
-      GRANT ALL PRIVILEGES ON TABLE bulk_jobs TO app_user;
-      GRANT ALL PRIVILEGES ON TABLE bulk_job_errors TO app_user;
-      GRANT ALL PRIVILEGES ON SEQUENCE bulk_job_errors_id_seq TO app_user;
+      GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE bulk_jobs TO app_user;
+      GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE bulk_job_errors TO app_user;
+      GRANT USAGE, SELECT ON SEQUENCE bulk_job_errors_id_seq TO app_user;
    END IF;
 END
 $do$;

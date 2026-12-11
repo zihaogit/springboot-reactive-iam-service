@@ -16,7 +16,7 @@
     },
     {
       "key": "password",
-      "value": "secret123"
+      "value": "<set-password>"
     },
     {
       "key": "email",
@@ -58,7 +58,7 @@
     },
     {
       "key": "basicAuthPass",
-      "value": "admin12345",
+      "value": "<set-admin-password>",
       "description": "Admin password for Basic Auth."
     },
     {
@@ -68,7 +68,7 @@
     },
     {
       "key": "johnAuthPass",
-      "value": "kX9#mQ2$vL7p",
+      "value": "<set-user-password>",
       "description": "Pre-seeded USER role account password."
     },
     {
@@ -203,6 +203,23 @@
         },
         {
           "name": "Login as Admin (Basic Auth)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const json = pm.response.json();",
+                  "    if (json.result) {",
+                  "        pm.collectionVariables.set('accessToken', json.result.accessToken);",
+                  "        pm.collectionVariables.set('refreshToken', json.result.refreshToken);",
+                  "    }",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "auth": {
               "type": "basic",
@@ -237,6 +254,23 @@
         },
         {
           "name": "Login as John Doe (USER role)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const json = pm.response.json();",
+                  "    if (json.result) {",
+                  "        pm.collectionVariables.set('accessToken', json.result.accessToken);",
+                  "        pm.collectionVariables.set('refreshToken', json.result.refreshToken);",
+                  "    }",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "auth": {
               "type": "basic",
@@ -271,6 +305,23 @@
         },
         {
           "name": "Login (JSON body)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const json = pm.response.json();",
+                  "    if (json.result) {",
+                  "        pm.collectionVariables.set('accessToken', json.result.accessToken);",
+                  "        pm.collectionVariables.set('refreshToken', json.result.refreshToken);",
+                  "    }",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "method": "POST",
             "header": [
@@ -299,6 +350,23 @@
         },
         {
           "name": "Refresh Token",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const json = pm.response.json();",
+                  "    if (json.result) {",
+                  "        pm.collectionVariables.set('accessToken', json.result.accessToken);",
+                  "        pm.collectionVariables.set('refreshToken', json.result.refreshToken);",
+                  "    }",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "method": "POST",
             "header": [
@@ -383,21 +451,16 @@
           "name": "Logout",
           "request": {
             "auth": {
-              "type": "basic",
-              "basic": [
+              "type": "bearer",
+              "bearer": [
                 {
-                  "key": "username",
-                  "value": "{{basicAuthUser}}",
-                  "type": "string"
-                },
-                {
-                  "key": "password",
-                  "value": "{{basicAuthPass}}",
+                  "key": "token",
+                  "value": "{{accessToken}}",
                   "type": "string"
                 }
               ]
             },
-            "method": "GET",
+            "method": "POST",
             "header": [],
             "url": {
               "raw": "{{baseUrl}}/auths/logout",
@@ -409,7 +472,7 @@
                 "logout"
               ]
             },
-            "description": "Logout the authenticated user. Requires Basic Auth or Bearer token.\n\nSets the user's `active` flag to false and clears the security context."
+            "description": "Logout the authenticated user. Revokes active JWTs in Redis without modifying account-enabled status."
           },
           "response": []
         }
@@ -419,19 +482,81 @@
       "name": "Users",
       "item": [
         {
+          "name": "Get current user (/users/me)",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/users/me",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "users",
+                "me"
+              ]
+            },
+            "description": "Get the currently authenticated user's profile hydrated from FusionAuth/Redis."
+          },
+          "response": []
+        },
+        {
+          "name": "Update current user (/users/me)",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"about\": \"Updated via /users/me\",\n  \"jobTitle\": \"Staff Engineer\",\n  \"skills\": \"Java, WebFlux, FusionAuth\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/users/me",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "users",
+                "me"
+              ]
+            },
+            "description": "Update the currently authenticated user's extended profile in FusionAuth."
+          },
+          "response": []
+        },
+        {
           "name": "Get all users (ADMIN)",
           "request": {
             "auth": {
-              "type": "basic",
-              "basic": [
+              "type": "bearer",
+              "bearer": [
                 {
-                  "key": "username",
-                  "value": "{{basicAuthUser}}",
-                  "type": "string"
-                },
-                {
-                  "key": "password",
-                  "value": "{{basicAuthPass}}",
+                  "key": "token",
+                  "value": "{{accessToken}}",
                   "type": "string"
                 }
               ]
@@ -448,7 +573,42 @@
                 "all"
               ]
             },
-            "description": "List all registered users. Requires ADMIN role."
+            "description": "List all registered users. Supports optional ?q= query string backed by FusionAuth search. Requires ADMIN role."
+          },
+          "response": []
+        },
+        {
+          "name": "Search users via CIAM (ADMIN)",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/users/all?q=John",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "users",
+                "all"
+              ],
+              "query": [
+                {
+                  "key": "q",
+                  "value": "John"
+                }
+              ]
+            },
+            "description": "Search users by FusionAuth profile/identity fields via ?q=. Requires ADMIN role."
           },
           "response": []
         },
@@ -456,16 +616,11 @@
           "name": "Get user by id",
           "request": {
             "auth": {
-              "type": "basic",
-              "basic": [
+              "type": "bearer",
+              "bearer": [
                 {
-                  "key": "username",
-                  "value": "{{basicAuthUser}}",
-                  "type": "string"
-                },
-                {
-                  "key": "password",
-                  "value": "{{basicAuthPass}}",
+                  "key": "token",
+                  "value": "{{accessToken}}",
                   "type": "string"
                 }
               ]
@@ -495,16 +650,11 @@
           "name": "Update user",
           "request": {
             "auth": {
-              "type": "basic",
-              "basic": [
+              "type": "bearer",
+              "bearer": [
                 {
-                  "key": "username",
-                  "value": "{{basicAuthUser}}",
-                  "type": "string"
-                },
-                {
-                  "key": "password",
-                  "value": "{{basicAuthPass}}",
+                  "key": "token",
+                  "value": "{{accessToken}}",
                   "type": "string"
                 }
               ]
@@ -536,7 +686,7 @@
                 }
               ]
             },
-            "description": "Partial update of user fields. Null/omitted fields are skipped. Requires USER or ADMIN role."
+            "description": "Partial update of user fields in FusionAuth. Null/omitted fields are skipped. Requires USER or ADMIN role."
           },
           "response": []
         },
@@ -544,16 +694,11 @@
           "name": "Delete user (ADMIN)",
           "request": {
             "auth": {
-              "type": "basic",
-              "basic": [
+              "type": "bearer",
+              "bearer": [
                 {
-                  "key": "username",
-                  "value": "{{basicAuthUser}}",
-                  "type": "string"
-                },
-                {
-                  "key": "password",
-                  "value": "{{basicAuthPass}}",
+                  "key": "token",
+                  "value": "{{accessToken}}",
                   "type": "string"
                 }
               ]
@@ -575,7 +720,37 @@
                 }
               ]
             },
-            "description": "Delete a user along with their roles and OTP records. Requires ADMIN role."
+            "description": "Delete a user in FusionAuth and PostgreSQL and revoke tokens. Requires ADMIN role."
+          },
+          "response": []
+        },
+        {
+          "name": "Trigger CIAM Drift Reconciliation (ADMIN)",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "POST",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/internal/jobs/reconcile-ciam-users",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "internal",
+                "jobs",
+                "reconcile-ciam-users"
+              ]
+            },
+            "description": "Reconciles PostgreSQL thin stubs and Redis caches with recently modified FusionAuth users. Requires ADMIN role."
           },
           "response": []
         }
@@ -852,16 +1027,11 @@
           ],
           "request": {
             "auth": {
-              "type": "basic",
-              "basic": [
+              "type": "bearer",
+              "bearer": [
                 {
-                  "key": "username",
-                  "value": "{{basicAuthUser}}",
-                  "type": "string"
-                },
-                {
-                  "key": "password",
-                  "value": "{{basicAuthPass}}",
+                  "key": "token",
+                  "value": "{{accessToken}}",
                   "type": "string"
                 }
               ]
@@ -919,16 +1089,11 @@
           ],
           "request": {
             "auth": {
-              "type": "basic",
-              "basic": [
+              "type": "bearer",
+              "bearer": [
                 {
-                  "key": "username",
-                  "value": "{{basicAuthUser}}",
-                  "type": "string"
-                },
-                {
-                  "key": "password",
-                  "value": "{{basicAuthPass}}",
+                  "key": "token",
+                  "value": "{{accessToken}}",
                   "type": "string"
                 }
               ]
@@ -980,16 +1145,11 @@
           ],
           "request": {
             "auth": {
-              "type": "basic",
-              "basic": [
+              "type": "bearer",
+              "bearer": [
                 {
-                  "key": "username",
-                  "value": "{{basicAuthUser}}",
-                  "type": "string"
-                },
-                {
-                  "key": "password",
-                  "value": "{{basicAuthPass}}",
+                  "key": "token",
+                  "value": "{{accessToken}}",
                   "type": "string"
                 }
               ]
@@ -1031,7 +1191,7 @@
                   "    pm.response.to.have.status(200);",
                   "    const json = pm.response.json();",
                   "    pm.expect(json.jobId).to.be.a('string');",
-                  "    pm.expect(json.status).to.be.oneOf(['ACCEPTED', 'PROCESSING', 'COMPLETED', 'PARTIAL', 'FAILED']);",
+                  "    pm.expect(json.status).to.be.oneOf(['ACCEPTED', 'PROCESSING', 'COMPLETED', 'PARTIALLY_COMPLETED', 'FAILED']);",
                   "    pm.expect(json.totalRecords).to.be.a('number');",
                   "});"
                 ],
@@ -1041,16 +1201,11 @@
           ],
           "request": {
             "auth": {
-              "type": "basic",
-              "basic": [
+              "type": "bearer",
+              "bearer": [
                 {
-                  "key": "username",
-                  "value": "{{basicAuthUser}}",
-                  "type": "string"
-                },
-                {
-                  "key": "password",
-                  "value": "{{basicAuthPass}}",
+                  "key": "token",
+                  "value": "{{accessToken}}",
                   "type": "string"
                 }
               ]
@@ -1089,16 +1244,11 @@
           ],
           "request": {
             "auth": {
-              "type": "basic",
-              "basic": [
+              "type": "bearer",
+              "bearer": [
                 {
-                  "key": "username",
-                  "value": "{{johnAuthUser}}",
-                  "type": "string"
-                },
-                {
-                  "key": "password",
-                  "value": "{{johnAuthPass}}",
+                  "key": "token",
+                  "value": "{{accessToken}}",
                   "type": "string"
                 }
               ]

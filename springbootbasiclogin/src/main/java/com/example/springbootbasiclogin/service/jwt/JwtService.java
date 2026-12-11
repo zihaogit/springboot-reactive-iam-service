@@ -2,6 +2,7 @@ package com.example.springbootbasiclogin.service.jwt;
 
 import com.example.springbootbasiclogin.config.ApplicationPropertiesConfig;
 import com.example.springbootbasiclogin.constant.AuthResponseCode;
+import com.example.springbootbasiclogin.entity.Users;
 import com.example.springbootbasiclogin.exception.CustomException;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.JwtException;
@@ -13,6 +14,7 @@ import org.springframework.stereotype.Service;
 
 import javax.crypto.SecretKey;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
 import java.util.Date;
 import java.util.List;
 
@@ -21,6 +23,10 @@ import java.util.List;
 public class JwtService {
 
     public static final String CLAIM_TOKEN_TYPE = "token_type";
+    public static final String CLAIM_USERNAME = "username";
+    public static final String CLAIM_UID = "uid";
+    public static final String CLAIM_FUSIONAUTH_ID = "fa_id";
+    public static final String CLAIM_ISSUED_AT_MS = "iat_ms";
     private static final int MIN_KEY_BYTES = 32;
 
     private final ApplicationPropertiesConfig applicationProperties;
@@ -45,18 +51,30 @@ public class JwtService {
         this.jwtParser = Jwts.parser().verifyWith(this.secretKey).build();
     }
 
-    public String generateAccessToken(String username, String email, List<String> roles) {
+    /**
+     * Generates an access JWT keyed by the immutable FusionAuth UUID (falling back to username if unlinked).
+     */
+    public String generateAccessToken(Users user, List<String> roles) {
         Date now = new Date();
         long ttlMillis = applicationProperties.getAuth().getJwt().getAccessTokenTtl().toMillis();
         Date expiry = new Date(now.getTime() + ttlMillis);
+        String subject = resolveSubject(user);
 
         var builder = Jwts.builder()
-                .subject(username)
+                .subject(subject)
                 .claim(CLAIM_TOKEN_TYPE, "ACCESS")
+                .claim(CLAIM_ISSUED_AT_MS, now.getTime())
+                .claim(CLAIM_UID, user.getId())
                 .claim("roles", roles);
 
-        if (email != null) {
-            builder.claim("email", email);
+        if (user.getUsername() != null) {
+            builder.claim(CLAIM_USERNAME, user.getUsername());
+        }
+        if (user.getEmail() != null) {
+            builder.claim("email", user.getEmail());
+        }
+        if (user.getFusionAuthUserId() != null && !user.getFusionAuthUserId().isBlank()) {
+            builder.claim(CLAIM_FUSIONAUTH_ID, user.getFusionAuthUserId());
         }
 
         return builder
@@ -67,19 +85,45 @@ public class JwtService {
                 .compact();
     }
 
-    public String generateRefreshToken(String username) {
+    /**
+     * Generates a refresh JWT keyed by the immutable FusionAuth UUID (falling back to username if unlinked).
+     */
+    public String generateRefreshToken(Users user) {
         Date now = new Date();
         long ttlMillis = applicationProperties.getAuth().getJwt().getRefreshTokenTtl().toMillis();
         Date expiry = new Date(now.getTime() + ttlMillis);
+        String subject = resolveSubject(user);
 
-        return Jwts.builder()
-                .subject(username)
+        var builder = Jwts.builder()
+                .subject(subject)
                 .claim(CLAIM_TOKEN_TYPE, "REFRESH")
+                .claim(CLAIM_ISSUED_AT_MS, now.getTime());
+
+        if (user.getUsername() != null) {
+            builder.claim(CLAIM_USERNAME, user.getUsername());
+        }
+
+        return builder
                 .issuer(applicationProperties.getAuth().getJwt().getIssuer())
                 .issuedAt(now)
                 .expiration(expiry)
                 .signWith(secretKey)
                 .compact();
+    }
+
+    public static Instant extractIssuedAt(Claims claims) {
+        Number iatMs = claims.get(CLAIM_ISSUED_AT_MS, Number.class);
+        if (iatMs != null) {
+            return Instant.ofEpochMilli(iatMs.longValue());
+        }
+        return claims.getIssuedAt() != null ? claims.getIssuedAt().toInstant() : null;
+    }
+
+    public static String resolveSubject(Users user) {
+        if (user.getFusionAuthUserId() != null && !user.getFusionAuthUserId().isBlank()) {
+            return user.getFusionAuthUserId();
+        }
+        return user.getUsername();
     }
 
     public Claims parseAndValidateToken(String token) {

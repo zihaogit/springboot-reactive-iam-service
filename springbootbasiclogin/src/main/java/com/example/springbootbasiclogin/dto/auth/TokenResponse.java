@@ -4,6 +4,7 @@ import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
+import lombok.ToString;
 
 @Data
 @Builder
@@ -11,7 +12,9 @@ import lombok.NoArgsConstructor;
 @AllArgsConstructor
 public class TokenResponse {
 
+    @ToString.Exclude
     private String accessToken;
+    @ToString.Exclude
     private String refreshToken;
     @Builder.Default
     private String tokenType = "Bearer";

@@ -6,6 +6,7 @@ import org.springframework.http.ResponseCookie;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ServerWebExchange;
 
+import java.util.Locale;
 import java.util.Optional;
 
 @Service
@@ -22,10 +23,16 @@ public class AuthCookieService {
         this.applicationProperties = applicationProperties;
     }
 
+    private boolean isSecureCookie() {
+        String baseUrl = applicationProperties.getApp().getBaseUrl();
+        return baseUrl != null && baseUrl.trim().toLowerCase(Locale.ROOT).startsWith("https://");
+    }
+
     public ResponseCookie generateAccessTokenCookie(String token) {
         long accessTtl = applicationProperties.getAuth().getJwt().getAccessTokenTtl().getSeconds();
         return ResponseCookie.from(ACCESS_TOKEN_COOKIE_NAME, token != null ? token : "")
                 .httpOnly(true)
+                .secure(isSecureCookie())
                 .sameSite("Lax")
                 .path(ROOT_PATH)
                 .maxAge(accessTtl)
@@ -36,6 +43,7 @@ public class AuthCookieService {
         long refreshTtl = applicationProperties.getAuth().getJwt().getRefreshTokenTtl().getSeconds();
         return ResponseCookie.from(REFRESH_TOKEN_COOKIE_NAME, token != null ? token : "")
                 .httpOnly(true)
+                .secure(isSecureCookie())
                 .sameSite("Strict")
                 .path(AUTHS_PATH)
                 .maxAge(refreshTtl)
@@ -45,6 +53,8 @@ public class AuthCookieService {
     public ResponseCookie generateClearAccessTokenCookie() {
         return ResponseCookie.from(ACCESS_TOKEN_COOKIE_NAME, "")
                 .httpOnly(true)
+                .secure(isSecureCookie())
+                .sameSite("Lax")
                 .path(ROOT_PATH)
                 .maxAge(0)
                 .build();
@@ -53,6 +63,8 @@ public class AuthCookieService {
     public ResponseCookie generateClearRefreshTokenCookie() {
         return ResponseCookie.from(REFRESH_TOKEN_COOKIE_NAME, "")
                 .httpOnly(true)
+                .secure(isSecureCookie())
+                .sameSite("Strict")
                 .path(AUTHS_PATH)
                 .maxAge(0)
                 .build();

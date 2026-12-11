@@ -8,6 +8,7 @@ import com.example.springbootbasiclogin.dto.bulk.JobStatusResponse;
 import com.example.springbootbasiclogin.dto.user.UserResponse;
 import com.example.springbootbasiclogin.service.auth.RegistrationService;
 import com.example.springbootbasiclogin.service.bulk.BulkJobService;
+import com.example.springbootbasiclogin.service.jwt.JwtService;
 import com.example.springbootbasiclogin.util.SanitizeUtil;
 import jakarta.validation.Valid;
 import lombok.RequiredArgsConstructor;
@@ -56,7 +57,7 @@ public class BulkJobController {
             @RequestBody @Valid BulkRegisterRequest request,
             @RequestHeader(value = "X-Idempotency-Key", required = false) String idempotencyKey,
             Authentication authentication) {
-        String adminUsername = authentication != null ? authentication.getName() : "system";
+        String adminUsername = resolveSubmittedBy(authentication);
         log.info("Received bulk user creation request with {} records from admin '{}' (idempotencyKey={})",
                 request.getRecords() != null ? request.getRecords().size() : 0,
                 SanitizeUtil.forLog(adminUsername),
@@ -77,5 +78,18 @@ public class BulkJobController {
         return bulkJobService.getStatus(jobId)
                 .map(ResponseEntity::ok)
                 .defaultIfEmpty(ResponseEntity.notFound().build());
+    }
+
+    private String resolveSubmittedBy(Authentication authentication) {
+        if (authentication == null) {
+            return "system";
+        }
+        if (authentication.getDetails() instanceof java.util.Map<?, ?> details) {
+            Object username = details.get(JwtService.CLAIM_USERNAME);
+            if (username != null && !username.toString().isBlank()) {
+                return username.toString();
+            }
+        }
+        return authentication.getName();
     }
 }

@@ -4,6 +4,7 @@ import com.example.springbootbasiclogin.config.ApplicationPropertiesConfig;
 import com.example.springbootbasiclogin.constant.AuthResponseCode;
 import com.example.springbootbasiclogin.model.AuthEmail;
 import com.example.springbootbasiclogin.exception.CustomException;
+import com.example.springbootbasiclogin.util.SanitizeUtil;
 import jakarta.mail.MessagingException;
 import jakarta.mail.internet.MimeMessage;
 import lombok.extern.slf4j.Slf4j;
@@ -39,7 +40,7 @@ public class LocalhostEmailService implements EmailService {
     }
 
     private void sendEmail(AuthEmail authEmail, String emailType) {
-        log.info("Start sending {} email to {}", emailType, authEmail.getEmail());
+        log.info("Start sending {} email to {}", emailType, SanitizeUtil.forLog(authEmail.getEmail()));
         String fromAddress = mailConfigConfig.getFrom();
         String senderName = mailConfigConfig.getName();
 
@@ -54,7 +55,8 @@ public class LocalhostEmailService implements EmailService {
 
             mailSender.send(message);
         } catch (MailException | UnsupportedEncodingException | MessagingException e) {
-            log.error("Failed to send {} email to {}: {}", emailType, authEmail.getEmail(), e.getMessage());
+            log.error("Failed to send {} email to {}: {}",
+                    emailType, SanitizeUtil.forLog(authEmail.getEmail()), SanitizeUtil.forLog(e.getMessage()));
             throw new CustomException(AuthResponseCode.AUTH_000201_FAILED_SEND_EMAIL, e);
         } finally {
             log.info("Finish sending {} email", emailType);

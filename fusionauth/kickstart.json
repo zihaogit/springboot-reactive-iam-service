@@ -1,0 +1,207 @@
+{
+  "variables": {
+    "webhookKeyId": "22222222-2222-2222-2222-222222222222",
+    "adminUserId": "00000000-0000-0000-0000-000000000001",
+    "johnUserId": "00000000-0000-0000-0000-000000000002"
+  },
+  "apiKeys": [
+    {
+      "key": "#{ENV.FUSIONAUTH_API_KEY}",
+      "description": "IAM Service Master API Key"
+    }
+  ],
+  "requests": [
+    {
+      "method": "POST",
+      "url": "/api/key/import/#{webhookKeyId}",
+      "body": {
+        "key": {
+          "algorithm": "HS256",
+          "name": "IAM Webhook HMAC Key",
+          "secret": "#{ENV.FUSIONAUTH_WEBHOOK_SIGNATURE_KEY}",
+          "type": "HMAC"
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "url": "/api/application/#{ENV.FUSIONAUTH_CLIENT_ID}",
+      "body": {
+        "application": {
+          "name": "SpringBoot Reactive IAM Service",
+          "roles": [
+            {
+              "name": "USER",
+              "description": "Standard application user",
+              "isDefault": true
+            },
+            {
+              "name": "ADMIN",
+              "description": "Application administrator"
+            }
+          ],
+          "oauthConfiguration": {
+            "clientSecret": "#{ENV.FUSIONAUTH_CLIENT_SECRET}",
+            "authorizedRedirectURLs": [
+              "#{ENV.FUSIONAUTH_REDIRECT_URI}"
+            ],
+            "enabledGrants": [
+              "authorization_code",
+              "refresh_token"
+            ],
+            "generateRefreshTokens": true
+          },
+          "loginConfiguration": {
+            "allowTokenRefresh": true,
+            "generateRefreshTokens": true,
+            "requireAuthentication": true
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "url": "/api/user/registration/#{adminUserId}",
+      "body": {
+        "user": {
+          "username": "admin",
+          "email": "admin@example.com",
+          "password": "admin12345",
+          "firstName": "Admin",
+          "lastName": "One",
+          "imageUrl": "https://image/admin/example.com",
+          "data": {
+            "about": "Generated Admin account 1",
+            "jobTitle": "Admin",
+            "languages": "English",
+            "skills": "SQL",
+            "projectsAndExperiences": "Administration of software",
+            "assignments": "Softbank"
+          }
+        },
+        "registration": {
+          "applicationId": "#{FUSIONAUTH_APPLICATION_ID}",
+          "roles": [
+            "admin"
+          ]
+        },
+        "skipVerification": true
+      }
+    },
+    {
+      "method": "POST",
+      "url": "/api/user/registration/#{adminUserId}",
+      "body": {
+        "registration": {
+          "applicationId": "#{ENV.FUSIONAUTH_CLIENT_ID}",
+          "roles": [
+            "ADMIN",
+            "USER"
+          ],
+          "verified": true
+        },
+        "skipRegistrationVerification": true
+      }
+    },
+    {
+      "method": "POST",
+      "url": "/api/user/registration/#{johnUserId}",
+      "body": {
+        "user": {
+          "username": "JohnDoe",
+          "email": "john@example.com",
+          "password": "kX9#mQ2$vL7p",
+          "firstName": "John",
+          "lastName": "Doe",
+          "imageUrl": "https://image/example.com",
+          "data": {
+            "about": "Generated User account 1",
+            "jobTitle": "Junior",
+            "languages": "English, Spanish",
+            "skills": "Java, Python",
+            "projectsAndExperiences": "Fintech mobile app",
+            "assignments": "Maybank"
+          }
+        },
+        "registration": {
+          "applicationId": "#{ENV.FUSIONAUTH_CLIENT_ID}",
+          "roles": [
+            "USER"
+          ],
+          "verified": true
+        },
+        "skipVerification": true,
+        "skipRegistrationVerification": true
+      }
+    },
+    {
+      "method": "PATCH",
+      "url": "/api/tenant/#{FUSIONAUTH_TENANT_ID}",
+      "body": {
+        "tenant": {
+          "eventConfiguration": {
+            "events": {
+              "user.create.complete": {
+                "enabled": true,
+                "transactionType": "None"
+              },
+              "user.registration.create.complete": {
+                "enabled": true,
+                "transactionType": "None"
+              },
+              "user.update.complete": {
+                "enabled": true,
+                "transactionType": "None"
+              },
+              "user.deactivate": {
+                "enabled": true,
+                "transactionType": "None"
+              },
+              "user.reactivate": {
+                "enabled": true,
+                "transactionType": "None"
+              },
+              "user.delete.complete": {
+                "enabled": true,
+                "transactionType": "None"
+              },
+              "user.email.verified": {
+                "enabled": true,
+                "transactionType": "None"
+              }
+            }
+          }
+        }
+      }
+    },
+    {
+      "method": "POST",
+      "url": "/api/webhook",
+      "body": {
+        "webhook": {
+          "description": "SpringBoot IAM Service Sync Webhook",
+          "url": "http://iam-service:8080/webhooks/fusionauth",
+          "global": true,
+          "connectTimeout": 3000,
+          "readTimeout": 5000,
+          "headers": {
+            "X-Webhook-Secret": "#{ENV.FUSIONAUTH_WEBHOOK_SECRET}"
+          },
+          "signatureConfiguration": {
+            "enabled": true,
+            "signingKeyId": "#{webhookKeyId}"
+          },
+          "eventsEnabled": {
+            "user.create.complete": true,
+            "user.registration.create.complete": true,
+            "user.update.complete": true,
+            "user.deactivate": true,
+            "user.reactivate": true,
+            "user.delete.complete": true,
+            "user.email.verified": true
+          }
+        }
+      }
+    }
+  ]
+}

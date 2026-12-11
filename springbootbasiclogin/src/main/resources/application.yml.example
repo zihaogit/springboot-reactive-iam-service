@@ -10,13 +10,13 @@ spring:
     active: ${SPRING_PROFILES_ACTIVE:kafka}
   r2dbc:
     username: ${POSTGRES_USER:postgres}
-    password: ${POSTGRES_PASSWORD:root}
+    password: ${POSTGRES_PASSWORD}
     url: r2dbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5432}/${POSTGRES_DB:security_assignment}
   flyway:
     username: ${spring.r2dbc.username}
     password: ${spring.r2dbc.password}
     url: jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5432}/${POSTGRES_DB:security_assignment}
-    locations: classpath:db/migration/common,classpath:db/migration/dev
+    locations: ${FLYWAY_LOCATIONS:classpath:db/migration/common}
     baseline-on-migrate: true
   data:
     redis:
@@ -118,7 +118,7 @@ spring:
       key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
       value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
       properties:
-        spring.json.trusted.packages: "*"
+        spring.json.trusted.packages: "com.example.springbootbasiclogin.*,java.util.*,java.lang.*"
     producer:
       key-serializer: org.apache.kafka.common.serialization.StringSerializer
       value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
@@ -128,3 +128,5 @@ app:
     topics:
       bulk-jobs: ${KAFKA_TOPIC_BULK_JOBS:bulk-jobs}
       bulk-jobs-dlq: ${KAFKA_TOPIC_BULK_JOBS_DLQ:bulk-jobs-dead-letter}
+      fusionauth-events: ${KAFKA_TOPIC_FUSIONAUTH_EVENTS:fusionauth-events}
+      fusionauth-events-dlq: ${KAFKA_TOPIC_FUSIONAUTH_EVENTS_DLQ:fusionauth-events-dead-letter}

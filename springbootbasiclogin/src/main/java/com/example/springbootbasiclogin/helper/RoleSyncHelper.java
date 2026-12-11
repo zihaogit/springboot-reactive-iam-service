@@ -21,19 +21,30 @@ public class RoleSyncHelper {
     }
 
     /**
-     * Ensures the user has at least the given target roles.
-     * Only adds missing roles — does not remove existing ones.
+     * Reconciles the user's local role projection to match FusionAuth's authoritative roles.
+     * Adds missing roles and removes roles that were revoked in FusionAuth.
      */
     public Mono<Void> syncRoles(int userId, List<String> targetRoles) {
         List<String> effectiveRoles = (targetRoles != null && !targetRoles.isEmpty())
-                ? targetRoles : List.of("USER");
+                ? targetRoles.stream()
+                        .filter(r -> r != null && !r.isBlank())
+                        .distinct()
+                        .toList()
+                : List.of("USER");
 
         return roleRepository.findByUserId(userId)
-                .map(Roles::getRole)
                 .collectList()
-                .flatMap(existingRoles -> {
+                .flatMap(existingRoleEntities -> {
+                    List<String> existingNames = existingRoleEntities.stream()
+                            .map(Roles::getRole)
+                            .toList();
+
+                    List<Roles> toRemove = existingRoleEntities.stream()
+                            .filter(r -> !effectiveRoles.contains(r.getRole()))
+                            .toList();
+
                     List<Roles> toAdd = effectiveRoles.stream()
-                            .filter(r -> !existingRoles.contains(r))
+                            .filter(r -> !existingNames.contains(r))
                             .map(r -> {
                                 Roles role = new Roles();
                                 role.setUserId(userId);
@@ -41,10 +52,15 @@ public class RoleSyncHelper {
                                 return role;
                             })
                             .toList();
-                    if (toAdd.isEmpty()) {
-                        return Mono.empty();
-                    }
-                    return roleRepository.saveAll(toAdd).then();
+
+                    Mono<Void> deleteMono = toRemove.isEmpty()
+                            ? Mono.empty()
+                            : roleRepository.deleteAll(toRemove);
+                    Mono<Void> saveMono = toAdd.isEmpty()
+                            ? Mono.empty()
+                            : roleRepository.saveAll(toAdd).then();
+
+                    return deleteMono.then(saveMono);
                 });
     }
 }

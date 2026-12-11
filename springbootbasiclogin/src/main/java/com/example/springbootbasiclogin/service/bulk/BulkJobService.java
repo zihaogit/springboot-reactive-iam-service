@@ -2,6 +2,7 @@ package com.example.springbootbasiclogin.service.bulk;
 
 import com.example.springbootbasiclogin.constant.BulkJobStatus;
 import com.example.springbootbasiclogin.dto.bulk.BulkJobError;
+import com.example.springbootbasiclogin.dto.bulk.BulkRegisterItem;
 import com.example.springbootbasiclogin.dto.bulk.BulkRegisterRequest;
 import com.example.springbootbasiclogin.dto.bulk.JobStatusResponse;
 import com.example.springbootbasiclogin.entity.BulkJob;
@@ -17,6 +18,7 @@ import reactor.core.publisher.Mono;
 
 import java.time.Duration;
 import java.time.ZonedDateTime;
+import java.util.List;
 import java.util.UUID;
 
 @Slf4j
@@ -49,12 +51,7 @@ public class BulkJobService {
 
     private Mono<String> createAndEnqueueJob(BulkRegisterRequest request, String adminUsername, String idempotencyKey) {
         String jobId = UUID.randomUUID().toString();
-        String payloadJson = null;
-        try {
-            payloadJson = objectMapper.writeValueAsString(request);
-        } catch (JsonProcessingException e) {
-            log.warn("Failed to serialize bulk request for audit: {}", e.getMessage());
-        }
+        String payloadJson = serializeRedactedPayload(request);
 
         boolean continueOnError = request.getOptions() != null && request.getOptions().isContinueOnError();
         BulkJob job = new BulkJob(
@@ -71,6 +68,34 @@ public class BulkJobService {
         return bulkJobRepository.save(job)
                 .flatMap(savedJob -> bulkJobProducer.sendJob(jobId, request, adminUsername))
                 .thenReturn(jobId);
+    }
+
+    private String serializeRedactedPayload(BulkRegisterRequest request) {
+        if (request == null) {
+            return null;
+        }
+        List<BulkRegisterItem> redactedRecords = request.getRecords() == null
+                ? null
+                : request.getRecords().stream()
+                        .map(item -> BulkRegisterItem.builder()
+                                .clientRefId(item.getClientRefId())
+                                .username(item.getUsername())
+                                .password("[REDACTED]")
+                                .email(item.getEmail())
+                                .build())
+                        .toList();
+
+        BulkRegisterRequest redactedRequest = BulkRegisterRequest.builder()
+                .options(request.getOptions())
+                .records(redactedRecords)
+                .build();
+
+        try {
+            return objectMapper.writeValueAsString(redactedRequest);
+        } catch (JsonProcessingException e) {
+            log.warn("Failed to serialize bulk request for audit: {}", e.getMessage());
+            return null;
+        }
     }
 
     public Mono<JobStatusResponse> getStatus(String jobId) {

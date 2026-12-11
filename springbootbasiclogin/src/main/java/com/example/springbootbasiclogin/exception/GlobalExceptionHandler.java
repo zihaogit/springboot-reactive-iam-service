@@ -4,6 +4,7 @@ import com.example.springbootbasiclogin.config.TraceIdWebFilter;
 import com.example.springbootbasiclogin.constant.AuthResponseCode;
 import com.example.springbootbasiclogin.dto.exception.ErrorResponse;
 import com.example.springbootbasiclogin.util.MessageUtil;
+import com.example.springbootbasiclogin.util.SanitizeUtil;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.tracing.Span;
 import io.micrometer.tracing.Tracer;
@@ -12,6 +13,7 @@ import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.ExceptionHandler;
 import org.springframework.web.bind.annotation.RestControllerAdvice;
+import org.springframework.web.server.ResponseStatusException;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
 
@@ -73,7 +75,7 @@ public class GlobalExceptionHandler {
         String code = AuthResponseCode.AUTH_000101_INVALID_OR_MISSING_PARAMETER.getCode();
         recordErrorMetricsAndTags(code, "400", ex);
 
-        log.warn("[traceId={}] Bad request input validation error: {}", traceId, ex.getMessage());
+        log.warn("[traceId={}] Bad request input validation error: {}", traceId, SanitizeUtil.forLog(ex.getMessage()));
 
         String message = messageUtil.getMessage(AuthResponseCode.AUTH_000101_INVALID_OR_MISSING_PARAMETER.getMessageKey());
         ErrorResponse response = ErrorResponse.builder()
@@ -85,6 +87,27 @@ public class GlobalExceptionHandler {
         return Mono.just(ResponseEntity
                 .status(AuthResponseCode.AUTH_000101_INVALID_OR_MISSING_PARAMETER.getHttpStatus())
                 .body(response));
+    }
+
+    @ExceptionHandler(ResponseStatusException.class)
+    public Mono<ResponseEntity<ErrorResponse>> handleResponseStatusException(
+            ResponseStatusException ex, ServerWebExchange exchange) {
+        String traceId = getTraceId(exchange);
+        String httpStatus = String.valueOf(ex.getStatusCode().value());
+        String code = ex.getStatusCode().is4xxClientError()
+                ? AuthResponseCode.AUTH_000101_INVALID_OR_MISSING_PARAMETER.getCode()
+                : AuthResponseCode.AUTH_000500_SERVER_ERROR.getCode();
+        recordErrorMetricsAndTags(code, httpStatus, ex);
+
+        log.warn("[traceId={}] Request error {}: {}", traceId, httpStatus, SanitizeUtil.forLog(ex.getReason()));
+
+        ErrorResponse response = ErrorResponse.builder()
+                .resultCode(code)
+                .resultMsg(ex.getReason() != null ? ex.getReason() : ex.getMessage())
+                .traceId(traceId)
+                .build();
+
+        return Mono.just(ResponseEntity.status(ex.getStatusCode()).body(response));
     }
 
     @ExceptionHandler(Exception.class)
@@ -115,9 +138,9 @@ public class GlobalExceptionHandler {
         recordErrorMetricsAndTags(code, httpStatus, ex);
 
         if (ex.getAuthResponseCode().getHttpStatus().is5xxServerError()) {
-            log.error("[traceId={}] Server error handling request: [{}] {}", traceId, code, ex.getMessage(), ex);
+            log.error("[traceId={}] Server error handling request: [{}] {}", traceId, code, SanitizeUtil.forLog(ex.getMessage()), ex);
         } else {
-            log.warn("[traceId={}] Client error: [{}] {}", traceId, code, ex.getMessage());
+            log.warn("[traceId={}] Client error: [{}] {}", traceId, code, SanitizeUtil.forLog(ex.getMessage()));
         }
 
         // Choose message based on presence of messageArgs

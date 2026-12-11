@@ -18,8 +18,6 @@ import org.springframework.security.config.annotation.method.configuration.Enabl
 import org.springframework.security.config.annotation.web.reactive.EnableWebFluxSecurity;
 import org.springframework.security.config.web.server.SecurityWebFiltersOrder;
 import org.springframework.security.config.web.server.ServerHttpSecurity;
-import org.springframework.security.crypto.bcrypt.BCryptPasswordEncoder;
-import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.security.web.server.SecurityWebFilterChain;
 import org.springframework.security.web.server.context.NoOpServerSecurityContextRepository;
 import org.springframework.security.web.server.header.XFrameOptionsServerHttpHeadersWriter;
@@ -48,11 +46,6 @@ public class SecurityConfig {
     private final ObjectProvider<MeterRegistry> meterRegistryProvider;
 
     @Bean
-    public PasswordEncoder passwordEncoder() {
-        return new BCryptPasswordEncoder();
-    }
-
-    @Bean
     public CorsConfigurationSource corsConfigurationSource() {
         CorsConfiguration configuration = new CorsConfiguration();
         List<String> origins = applicationProperties.getApp().getAllowedOrigins();
@@ -61,7 +54,8 @@ public class SecurityConfig {
         }
         configuration.setAllowedOrigins(origins);
         configuration.setAllowedMethods(Arrays.asList("GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "PATCH"));
-        configuration.setAllowedHeaders(Arrays.asList("Authorization", "Content-Type", "Accept", "X-Requested-With", "Origin"));
+        configuration.setAllowedHeaders(
+                Arrays.asList("Authorization", "Content-Type", "Accept", "X-Requested-With", "Origin"));
         configuration.setAllowCredentials(true);
         configuration.setMaxAge(3600L);
 
@@ -84,8 +78,8 @@ public class SecurityConfig {
         String traceId = (tracer != null && tracer.currentSpan() != null && tracer.currentSpan().context() != null)
                 ? tracer.currentSpan().context().traceId()
                 : (exchange.getAttribute(TraceIdWebFilter.TRACE_ID_ATTRIBUTE) != null)
-                    ? exchange.getAttribute(TraceIdWebFilter.TRACE_ID_ATTRIBUTE).toString()
-                    : "N/A";
+                        ? exchange.getAttribute(TraceIdWebFilter.TRACE_ID_ATTRIBUTE).toString()
+                        : "N/A";
 
         if (tracer != null && tracer.currentSpan() != null) {
             tracer.currentSpan().tag("error.code", code);
@@ -93,7 +87,8 @@ public class SecurityConfig {
         }
 
         if (meterRegistry != null) {
-            meterRegistry.counter("auth_errors_total", "code", code, "status", String.valueOf(status.value())).increment();
+            meterRegistry.counter("auth_errors_total", "code", code, "status", String.valueOf(status.value()))
+                    .increment();
         }
 
         ErrorResponse errorResponse = ErrorResponse.builder()
@@ -107,7 +102,8 @@ public class SecurityConfig {
             bytes = objectMapper.writeValueAsBytes(errorResponse);
         } catch (JsonProcessingException e) {
             log.error("Failed to serialize security error response: {}", e.getMessage(), e);
-            bytes = ("{\"resultCode\":\"" + code + "\",\"resultMsg\":\"" + message + "\",\"traceId\":\"" + traceId + "\"}").getBytes(StandardCharsets.UTF_8);
+            bytes = ("{\"resultCode\":\"" + code + "\",\"resultMsg\":\"" + message + "\",\"traceId\":\"" + traceId
+                    + "\"}").getBytes(StandardCharsets.UTF_8);
         }
 
         return exchange.getResponse().writeWith(Mono.just(exchange.getResponse().bufferFactory().wrap(bytes)));
@@ -124,8 +120,8 @@ public class SecurityConfig {
                         .frameOptions(frameOptions -> frameOptions.mode(XFrameOptionsServerHttpHeadersWriter.Mode.DENY))
                         .contentTypeOptions(Customizer.withDefaults())
                         .xssProtection(Customizer.withDefaults())
-                        .contentSecurityPolicy(csp -> csp.policyDirectives("default-src 'self'; frame-ancestors 'none'; object-src 'none';"))
-                )
+                        .contentSecurityPolicy(csp -> csp
+                                .policyDirectives("default-src 'self'; frame-ancestors 'none'; object-src 'none';")))
                 .exceptionHandling(exceptions -> exceptions
                         .authenticationEntryPoint((exchange, ex) -> writeSecurityError(
                                 exchange, HttpStatus.UNAUTHORIZED,
@@ -134,24 +130,27 @@ public class SecurityConfig {
                         .accessDeniedHandler((exchange, ex) -> writeSecurityError(
                                 exchange, HttpStatus.FORBIDDEN,
                                 AuthResponseCode.AUTH_000403_ACCESS_DENIED.getCode(),
-                                "Access denied. Insufficient permissions."))
-                )
+                                "Access denied. Insufficient permissions.")))
                 .authorizeExchange((ServerHttpSecurity.AuthorizeExchangeSpec exchanges) -> {
                     ServerHttpSecurity.AuthorizeExchangeSpec.Access publicMatchers = exchanges
                             .pathMatchers(
                                     "/auths/register", "/auths/verify-email", "/auths/verify-email/**",
                                     "/auths/fp", "/auths/reset-password", "/auths/login", "/auths/refresh",
-                                    "/auths/social/**", "/webhooks/**", "/api/users", "/actuator/**"
-                            );
+                                    "/auths/social/**", "/webhooks/**", "/api/users",
+                                    "/actuator/health", "/actuator/health/**", "/actuator/info",
+                                    "/actuator/prometheus");
                     ServerHttpSecurity.AuthorizeExchangeSpec spec = publicMatchers.permitAll();
 
                     if (applicationProperties.getSpringdoc().getSwaggerUi().isEnabled()) {
-                        spec = spec.pathMatchers("/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**", "/webjars/**").permitAll();
+                        spec = spec.pathMatchers("/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**", "/webjars/**")
+                                .permitAll();
                     } else {
-                        spec = spec.pathMatchers("/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**", "/webjars/**").hasRole("ADMIN");
+                        spec = spec.pathMatchers("/swagger-ui.html", "/swagger-ui/**", "/v3/api-docs/**", "/webjars/**")
+                                .hasRole("ADMIN");
                     }
 
-                    spec.pathMatchers("/internal/**", "/api/users/bulk", "/api/jobs/**").hasRole("ADMIN")
+                    spec.pathMatchers("/internal/**", "/api/users/bulk", "/api/jobs/**", "/actuator/**")
+                            .hasRole("ADMIN")
                             .anyExchange().authenticated();
                 })
                 .addFilterAt(jwtAuthenticationWebFilter, SecurityWebFiltersOrder.AUTHENTICATION)

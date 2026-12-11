@@ -5,6 +5,7 @@ import lombok.AllArgsConstructor;
 import lombok.Builder;
 import lombok.Data;
 import lombok.NoArgsConstructor;
+import lombok.ToString;
 
 @Data
 @Builder
@@ -12,9 +13,11 @@ import lombok.NoArgsConstructor;
 @AllArgsConstructor
 public class ChangePasswordRequest {
 
+    @ToString.Exclude
     @NotBlank(message = "Current password is required")
     private String currentPassword;
 
+    @ToString.Exclude
     @NotBlank(message = "New password is required")
     private String newPassword;
 }
