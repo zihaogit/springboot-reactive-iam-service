@@ -1,5 +1,6 @@
 package com.example.springbootbasiclogin.service.auth;
 
+import com.example.springbootbasiclogin.util.SanitizeUtil;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.data.redis.core.ReactiveRedisTemplate;
@@ -7,6 +8,7 @@ import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
 
 import java.time.Duration;
+import java.util.Locale;
 
 @Service
 @Slf4j
@@ -32,11 +34,11 @@ public class OtpRedisServiceImpl implements OtpRedisService {
         if (email == null || email.isBlank()) {
             return saveVerificationOtp(otp, userId, ttl);
         }
-        String emailKey = OTP_EMAIL_PREFIX + email.toLowerCase().trim();
+        String emailKey = OTP_EMAIL_PREFIX + email.toLowerCase(Locale.ROOT).trim();
         String legacyKey = OTP_VERIFY_PREFIX + otp;
         String emailVal = otp + ":" + userId;
         String legacyVal = String.valueOf(userId);
-        log.debug("Saving scoped verification OTP for email={} userId={} ttl={}s", email, userId, ttl.toSeconds());
+        log.debug("Saving scoped verification OTP for email={} userId={} ttl={}s", SanitizeUtil.forLog(email), userId, ttl.toSeconds());
         return redisTemplate.opsForValue().set(emailKey, emailVal, ttl)
                 .then(redisTemplate.opsForValue().set(legacyKey, legacyVal, ttl));
     }
@@ -55,8 +57,8 @@ public class OtpRedisServiceImpl implements OtpRedisService {
         if (email == null || email.isBlank()) {
             return getAndEvictVerificationOtp(otp);
         }
-        String emailKey = OTP_EMAIL_PREFIX + email.toLowerCase().trim();
-        return redisTemplate.opsForValue().getAndDelete(emailKey)
+        String emailKey = OTP_EMAIL_PREFIX + email.toLowerCase(Locale.ROOT).trim();
+        return redisTemplate.opsForValue().get(emailKey)
                 .flatMap(val -> {
                     String[] parts = val.split(":", 2);
                     if (parts.length == 2) {
@@ -64,7 +66,9 @@ public class OtpRedisServiceImpl implements OtpRedisService {
                             int savedOtp = Integer.parseInt(parts[0]);
                             int userId = Integer.parseInt(parts[1]);
                             if (savedOtp == otp) {
-                                return redisTemplate.opsForValue().delete(OTP_VERIFY_PREFIX + otp)
+                                return redisTemplate.opsForValue().delete(emailKey)
+                                        .then(redisTemplate.opsForValue().delete(OTP_VERIFY_PREFIX + otp))
+                                        .doOnSuccess(ignored -> log.debug("Evicted verification OTP for userId={}", userId))
                                         .thenReturn(userId);
                             }
                         } catch (NumberFormatException e) {
@@ -72,8 +76,7 @@ public class OtpRedisServiceImpl implements OtpRedisService {
                         }
                     }
                     return Mono.empty();
-                })
-                .switchIfEmpty(Mono.defer(() -> getAndEvictVerificationOtp(otp)));
+                });
     }
 
     @Override

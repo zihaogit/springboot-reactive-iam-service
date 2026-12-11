@@ -9,8 +9,11 @@ import org.springframework.boot.ApplicationRunner;
 import org.springframework.core.env.Environment;
 import org.springframework.stereotype.Component;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Locale;
+import java.util.Set;
 
 /**
  * Validates critical security settings at application startup.
@@ -21,6 +24,11 @@ import java.util.List;
 @RequiredArgsConstructor
 public class SecurityStartupValidator implements ApplicationRunner {
 
+    private static final int MIN_KEY_BYTES = 32;
+    private static final Set<String> WEAK_DEFAULTS = Set.of(
+            "root", "admin", "password", "changemeredispass", "secret123", "admin12345"
+    );
+
     private final Environment environment;
     private final ApplicationPropertiesConfig applicationProperties;
 
@@ -30,29 +38,45 @@ public class SecurityStartupValidator implements ApplicationRunner {
         boolean isProd = activeProfiles.contains("prod") || activeProfiles.contains("production");
 
         String jwtSecret = applicationProperties.getAuth().getJwt().getSecret();
-        if (jwtSecret == null || jwtSecret.isBlank() || jwtSecret.trim().length() < 32) {
-            throw new CustomException(
-                    AuthResponseCode.AUTH_000105_INVALID_SECRET_KEY,
-                    "CRITICAL SECURITY VIOLATION: JWT_SECRET must be set via environment variable and be at least 32 characters long!"
-            );
+        if (jwtSecret == null || jwtSecret.isBlank()
+                || jwtSecret.trim().startsWith("<your-")
+                || jwtSecret.getBytes(StandardCharsets.UTF_8).length < MIN_KEY_BYTES) {
+            throw new CustomException(AuthResponseCode.AUTH_000105_INVALID_SECRET_KEY, "CRITICAL SECURITY VIOLATION: JWT_SECRET must be set via environment variable and be at least 32 bytes long!");
         }
 
         if (isProd) {
+            validateProdSecret("JWT_SECRET", jwtSecret);
+
             String webhookSecret = applicationProperties.getAuth().getWebhook().getSecret();
-            if (webhookSecret == null || webhookSecret.isBlank()) {
-                throw new CustomException(
-                        AuthResponseCode.AUTH_000105_INVALID_SECRET_KEY,
-                        "CRITICAL SECURITY VIOLATION: FUSIONAUTH_WEBHOOK_SECRET must be set via environment variable in production!"
-                );
-            }
+            validateProdSecret("FUSIONAUTH_WEBHOOK_SECRET", webhookSecret);
 
             String webhookSignatureKey = applicationProperties.getAuth().getWebhook().getSignatureKey();
-            if (webhookSignatureKey == null || webhookSignatureKey.isBlank()) {
-                throw new CustomException(
-                        AuthResponseCode.AUTH_000105_INVALID_SECRET_KEY,
-                        "CRITICAL SECURITY VIOLATION: FUSIONAUTH_WEBHOOK_SIGNATURE_KEY must be set via environment variable in production!"
-                );
+            validateProdSecret("FUSIONAUTH_WEBHOOK_SIGNATURE_KEY", webhookSignatureKey);
+            if (webhookSignatureKey.getBytes(StandardCharsets.UTF_8).length < MIN_KEY_BYTES) {
+                throw new CustomException(AuthResponseCode.AUTH_000105_INVALID_SECRET_KEY, "CRITICAL SECURITY VIOLATION: FUSIONAUTH_WEBHOOK_SIGNATURE_KEY must be at least 32 bytes long in production!");
+            }
+
+            validateProdSecret("POSTGRES_PASSWORD", applicationProperties.getSpring().getR2dbc().getPassword());
+            validateProdSecret("FUSIONAUTH_CLIENT_SECRET", applicationProperties.getAuth().getFusionauth().getClientSecret());
+            validateProdSecret("FUSIONAUTH_API_KEY", applicationProperties.getAuth().getFusionauth().getApiKey());
+
+            String mailProvider = applicationProperties.getAuth().getMailConfig().getProvider();
+            if ("log".equalsIgnoreCase(mailProvider)) {
+                throw new CustomException(AuthResponseCode.AUTH_000105_INVALID_SECRET_KEY, "CRITICAL SECURITY VIOLATION: auth.mail-config.provider cannot be 'log' in production!");
             }
         }
+    }
+
+    private void validateProdSecret(String name, String value) {
+        if (value == null || value.isBlank() || isWeakOrPlaceholder(value)) {
+            throw new CustomException(AuthResponseCode.AUTH_000105_INVALID_SECRET_KEY, "CRITICAL SECURITY VIOLATION: " + name + " must be configured with a strong non-default secret in production!");
+        }
+    }
+
+    private boolean isWeakOrPlaceholder(String value) {
+        String normalized = value.trim().toLowerCase(Locale.ROOT);
+        return WEAK_DEFAULTS.contains(normalized)
+                || normalized.startsWith("dummy-")
+                || normalized.startsWith("<your-");
     }
 }

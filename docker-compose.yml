@@ -30,9 +30,9 @@ services:
       - "6379:6379"
     volumes:
       - redis_data:/data
-    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:-ChangeMeRedisPass}
+    command: redis-server --appendonly yes --requirepass ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env}
     healthcheck:
-      test: ["CMD-SHELL", "redis-cli -a ${REDIS_PASSWORD:-ChangeMeRedisPass} ping | grep PONG"]
+      test: ["CMD-SHELL", "redis-cli -a ${REDIS_PASSWORD:?REDIS_PASSWORD must be set in .env} ping | grep PONG"]
       interval: 10s
       timeout: 5s
       retries: 5
@@ -40,6 +40,8 @@ services:
   fusionauth:
     image: fusionauth/fusionauth-app:latest
     container_name: my_fusionauth
+    env_file:
+      - .env
     depends_on:
       postgres:
         condition: service_healthy
@@ -53,6 +55,9 @@ services:
       FUSIONAUTH_APP_RUNTIME_MODE: development
       FUSIONAUTH_APP_URL: http://localhost:9011
       SEARCH_TYPE: database
+      FUSIONAUTH_APP_KICKSTART_FILE: /usr/local/fusionauth/config/kickstart.json
+    volumes:
+      - ./fusionauth/kickstart.json:/usr/local/fusionauth/config/kickstart.json:ro
     ports:
       - "9011:9011"
     restart: unless-stopped
@@ -100,6 +105,8 @@ services:
 
   iam-service:
     image: springboot-reactive-iam-service:latest
+    build:
+      context: ./springbootbasiclogin
     container_name: my_iam_service
     env_file:
       - .env
@@ -138,8 +145,8 @@ services:
     ports:
       - "3000:3000"
     environment:
-      - GF_SECURITY_ADMIN_USER=admin
-      - GF_SECURITY_ADMIN_PASSWORD=admin
+      - GF_SECURITY_ADMIN_USER=${GF_SECURITY_ADMIN_USER:-admin}
+      - GF_SECURITY_ADMIN_PASSWORD=${GF_SECURITY_ADMIN_PASSWORD:?GF_SECURITY_ADMIN_PASSWORD must be set in .env}
       - GF_USERS_ALLOW_SIGN_UP=false
       - GF_DASHBOARDS_DEFAULT_HOME_DASHBOARD_PATH=/etc/grafana/provisioning/dashboards/iam-service-dashboard.json
     volumes:
@@ -155,7 +162,7 @@ services:
     ports:
       - "8888:8080"
     volumes:
-      - /var/run/docker.sock:/var/run/docker.sock
+      - /var/run/docker.sock:/var/run/docker.sock:ro
 
 volumes:
   postgres_data:

@@ -20,57 +20,26 @@ import org.springframework.data.relational.core.mapping.Table;
 @Table(name="users")
 public class Users {
 
-    // define fields
+    // define fields (thin DB projection; FusionAuth holds credentials & extended profile)
     @Id
     @Column("id")
     private int id;
 
+    @JsonIgnore
+    @Column("fusionauth_user_id")
+    private String fusionAuthUserId;
+
     @Column("username")
     private String username;
 
-    @JsonIgnore
-    @Column("password")
-    private String password;
-
-    @Column("first_name")
-    private String firstName;
-
-    @Column("last_name")
-    private String lastName;
-
     @Column("email")
     private String email;
-
-    @Column("about")
-    private String about;
-
-    @Column("job_title")
-    private String jobTitle;
-
-    @Column("languages")
-    private String languages;
-
-    @Column("skills")
-    private String skills;
-
-    @Column("projects_experiences")
-    private String projectsAndExperiences;
-
-    @Column("assignments")
-    private String assignments;
-
-    @Column("profile_pic")
-    private String profilePic;
 
     @Column("active")
     private boolean active;
 
     @Column("verified")
     private boolean verified;
-
-    @JsonIgnore
-    @Column("fusionauth_user_id")
-    private String fusionAuthUserId;
 
     @CreatedDate
     @Column("created_at")

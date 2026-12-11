@@ -7,6 +7,7 @@ import jakarta.validation.constraints.Size;
 import lombok.AllArgsConstructor;
 import lombok.Data;
 import lombok.NoArgsConstructor;
+import lombok.ToString;
 
 @Data
 @NoArgsConstructor
@@ -17,6 +18,7 @@ public class RegisterRequest {
     @Size(max = 255)
     private String username;
 
+    @ToString.Exclude
     @NotBlank
     private String password;
 

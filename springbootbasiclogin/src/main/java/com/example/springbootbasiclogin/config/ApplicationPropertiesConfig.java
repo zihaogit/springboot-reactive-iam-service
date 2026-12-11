@@ -5,6 +5,7 @@ import jakarta.validation.constraints.NotBlank;
 import jakarta.validation.constraints.NotEmpty;
 import jakarta.validation.constraints.NotNull;
 import lombok.Data;
+import lombok.ToString;
 import org.springframework.boot.context.properties.ConfigurationProperties;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
@@ -80,6 +81,7 @@ public class ApplicationPropertiesConfig {
         @NotBlank
         private String username;
 
+        @ToString.Exclude
         @NotNull
         @NotBlank
         private String password;
@@ -96,6 +98,7 @@ public class ApplicationPropertiesConfig {
         @NotBlank
         private String username;
 
+        @ToString.Exclude
         @NotNull
         @NotBlank
         private String password;
@@ -283,6 +286,7 @@ public class ApplicationPropertiesConfig {
     @Data
     public static class JwtConfig {
 
+        @ToString.Exclude
         @NotNull
         @NotBlank
         private String secret;
@@ -309,6 +313,7 @@ public class ApplicationPropertiesConfig {
         @NotBlank
         private String clientId;
 
+        @ToString.Exclude
         @NotNull
         @NotBlank
         private String clientSecret;
@@ -317,6 +322,7 @@ public class ApplicationPropertiesConfig {
         @NotBlank
         private String redirectUri;
 
+        @ToString.Exclude
         @NotNull
         @NotBlank
         private String apiKey;
@@ -329,10 +335,12 @@ public class ApplicationPropertiesConfig {
     @Data
     public static class WebhookConfig {
 
+        @ToString.Exclude
         @NotNull
         @NotBlank
         private String secret;
 
+        @ToString.Exclude
         @NotNull
         @NotBlank
         private String signatureKey;

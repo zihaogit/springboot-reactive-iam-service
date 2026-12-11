@@ -7,7 +7,11 @@ import com.example.springbootbasiclogin.dto.auth.TokenResponse;
 import com.example.springbootbasiclogin.entity.Users;
 import com.example.springbootbasiclogin.exception.CustomException;
 import com.example.springbootbasiclogin.helper.RoleSyncHelper;
+import com.example.springbootbasiclogin.helper.UserStubSyncHelper;
 import com.example.springbootbasiclogin.repo.UserRepository;
+import com.example.springbootbasiclogin.service.fusionauth.FusionAuthUserService;
+import com.example.springbootbasiclogin.service.jwt.JwtService;
+import com.example.springbootbasiclogin.util.SanitizeUtil;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.boot.context.event.ApplicationReadyEvent;
@@ -15,7 +19,6 @@ import org.springframework.context.event.EventListener;
 import org.springframework.core.ParameterizedTypeReference;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
-import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.BodyInserters;
 import org.springframework.web.reactive.function.client.WebClient;
@@ -43,9 +46,10 @@ public class SocialAuthService {
     private final WebClient fusionAuthWebClient;
     private final ApplicationPropertiesConfig applicationProperties;
     private final UserRepository userRepository;
-    private final PasswordEncoder passwordEncoder;
     private final AuthService authService;
     private final RoleSyncHelper roleSyncHelper;
+    private final UserStubSyncHelper userStubSyncHelper;
+    private final FusionAuthUserService fusionAuthUserService;
     private final org.springframework.data.redis.core.ReactiveRedisTemplate<String, String> redisTemplate;
 
     private final Map<String, String> idpCache = new ConcurrentHashMap<>();
@@ -173,13 +177,14 @@ public class SocialAuthService {
             return Mono.error(new CustomException(AuthResponseCode.AUTH_000101_INVALID_OR_MISSING_PARAMETER));
         }
 
-        if (state != null && !state.isBlank()) {
-            return redisTemplate.opsForValue().getAndDelete("oauth:state:" + state)
-                    .switchIfEmpty(Mono.error(new CustomException(AuthResponseCode.AUTH_000403_ACCESS_DENIED)))
-                    .then(exchangeCodeAndProvision(code));
+        if (state == null || state.isBlank()) {
+            log.warn("OAuth2 callback rejected: missing state parameter");
+            return Mono.error(new CustomException(AuthResponseCode.AUTH_000403_ACCESS_DENIED));
         }
 
-        return exchangeCodeAndProvision(code);
+        return redisTemplate.opsForValue().getAndDelete("oauth:state:" + state)
+                .switchIfEmpty(Mono.error(new CustomException(AuthResponseCode.AUTH_000403_ACCESS_DENIED)))
+                .then(exchangeCodeAndProvision(code));
     }
 
     private Mono<TokenResponse> exchangeCodeAndProvision(String code) {
@@ -226,7 +231,8 @@ public class SocialAuthService {
     }
 
     /**
-     * Provisions new user or updates existing user, then generates native JWT tokens.
+     * Links or upserts the thin local DB stub and generates native JWT tokens.
+     * Extended profile fields remain solely in FusionAuth.
      */
     private Mono<TokenResponse> provisionAndGenerateTokens(Map<String, Object> userInfo) {
         String email = (String) userInfo.get("email");
@@ -241,14 +247,6 @@ public class SocialAuthService {
 
         Object emailVerifiedObj = userInfo.get("email_verified");
         boolean isEmailVerified = Boolean.TRUE.equals(emailVerifiedObj) || "true".equalsIgnoreCase(String.valueOf(emailVerifiedObj));
-
-        String name = (String) userInfo.get("name");
-        String givenName = (String) userInfo.get("given_name");
-        String familyName = (String) userInfo.get("family_name");
-        String firstName = givenName != null ? givenName : (name != null ? name.split(" ")[0] : "");
-        String lastName = familyName != null ? familyName
-                : (name != null && name.contains(" ") ? name.substring(name.indexOf(" ") + 1) : "");
-
         String defaultUsername = determineUsername(preferredUsername, resolvedEmail);
 
         Mono<Users> userMono = (sub != null && !sub.isBlank())
@@ -268,8 +266,8 @@ public class SocialAuthService {
                                 return userRepository.save(userByEmail);
                             });
                 }))
-                .flatMap(existingUser -> handleExistingUser(existingUser, fusionAuthRoles))
-                .switchIfEmpty(Mono.defer(() -> provisionNewUser(resolvedEmail, sub, firstName, lastName, defaultUsername, fusionAuthRoles)));
+                .flatMap(existingUser -> handleExistingUser(existingUser, sub, fusionAuthRoles))
+                .switchIfEmpty(Mono.defer(() -> provisionNewUser(resolvedEmail, sub, defaultUsername, fusionAuthRoles)));
     }
 
     private String determineEmail(String email, String preferredUsername, String sub) {
@@ -294,33 +292,24 @@ public class SocialAuthService {
                 : "user_" + UUID.randomUUID().toString().substring(0, 8);
     }
 
-    private Mono<TokenResponse> handleExistingUser(Users existingUser, List<String> fusionAuthRoles) {
-        log.info("Returning social login for existing user: {}", existingUser.getUsername());
+    private Mono<TokenResponse> handleExistingUser(Users existingUser, String sub, List<String> fusionAuthRoles) {
+        log.info("Returning social login for existing user: {}", SanitizeUtil.forLog(existingUser.getUsername()));
         existingUser.setActive(true);
         return userRepository.save(existingUser)
-                .flatMap(saved -> roleSyncHelper.syncRoles(saved.getId(), fusionAuthRoles)
-                        .then(authService.generateTokensForUser(saved.getUsername())));
+                .flatMap(saved -> fusionAuthUserService.evictProfileCache(sub)
+                        .then(roleSyncHelper.syncRoles(saved.getId(), fusionAuthRoles))
+                        .then(authService.generateTokensForUser(JwtService.resolveSubject(saved))));
     }
 
-    private Mono<TokenResponse> provisionNewUser(String email, String sub, String firstName, String lastName,
+    private Mono<TokenResponse> provisionNewUser(String email, String sub,
                                                 String defaultUsername, List<String> fusionAuthRoles) {
-        log.info("First time social login. Provisioning new user with email: {}", email);
-        return resolveUniqueUsername(defaultUsername)
-                .flatMap(uniqueUsername -> {
-                    Users newUser = new Users();
-                    newUser.setUsername(uniqueUsername);
-                    newUser.setEmail(email);
-                    newUser.setFusionAuthUserId(sub);
-                    newUser.setFirstName(firstName);
-                    newUser.setLastName(lastName);
-                    newUser.setPassword(passwordEncoder.encode(UUID.randomUUID().toString()));
-                    newUser.setVerified(true);
-                    newUser.setActive(true);
-
-                    return userRepository.save(newUser)
-                            .flatMap(savedUser -> roleSyncHelper.syncRoles(savedUser.getId(), fusionAuthRoles)
-                                    .then(authService.generateTokensForUser(savedUser.getUsername())));
-                });
+        log.info("First time social login. Provisioning thin stub for email: {}", SanitizeUtil.forLog(email));
+        return userStubSyncHelper.resolveUniqueUsername(defaultUsername)
+                .flatMap(uniqueUsername -> userStubSyncHelper.upsertStub(
+                                sub, uniqueUsername, email, true, true, true)
+                        .flatMap(savedUser -> fusionAuthUserService.evictProfileCache(sub)
+                                .then(roleSyncHelper.syncRoles(savedUser.getId(), fusionAuthRoles))
+                                .then(authService.generateTokensForUser(JwtService.resolveSubject(savedUser)))));
     }
 
     private List<String> extractRoles(Map<String, Object> userInfo) {
@@ -349,14 +338,5 @@ public class SocialAuthService {
             }
         }
         return new ArrayList<>(roles);
-    }
-
-    private Mono<String> resolveUniqueUsername(String baseUsername) {
-        return userRepository.findByUsername(baseUsername)
-                .flatMap(existing -> {
-                    String candidate = baseUsername + "_" + UUID.randomUUID().toString().substring(0, 4);
-                    return resolveUniqueUsername(candidate);
-                })
-                .switchIfEmpty(Mono.just(baseUsername));
     }
 }

@@ -1,7 +1,10 @@
 package com.example.springbootbasiclogin.config;
 
 import com.example.springbootbasiclogin.exception.CustomException;
+import com.example.springbootbasiclogin.service.auth.AuthCookieService;
+import com.example.springbootbasiclogin.service.auth.TokenService;
 import com.example.springbootbasiclogin.service.jwt.JwtService;
+import com.example.springbootbasiclogin.util.SanitizeUtil;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.JwtException;
 import lombok.extern.slf4j.Slf4j;
@@ -15,8 +18,11 @@ import org.springframework.web.server.WebFilter;
 import org.springframework.web.server.WebFilterChain;
 import reactor.core.publisher.Mono;
 
+import java.time.Instant;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.List;
+import java.util.Map;
 
 @Component
 @Slf4j
@@ -26,12 +32,15 @@ public class JwtAuthenticationWebFilter implements WebFilter {
     public static final String ROLE_PREFIX = "ROLE_";
 
     private final JwtService jwtService;
-    private final com.example.springbootbasiclogin.service.auth.AuthCookieService authCookieService;
+    private final AuthCookieService authCookieService;
+    private final TokenService tokenService;
 
     public JwtAuthenticationWebFilter(JwtService jwtService,
-                                     com.example.springbootbasiclogin.service.auth.AuthCookieService authCookieService) {
+                                      AuthCookieService authCookieService,
+                                      TokenService tokenService) {
         this.jwtService = jwtService;
         this.authCookieService = authCookieService;
+        this.tokenService = tokenService;
     }
 
     @Override
@@ -49,7 +58,9 @@ public class JwtAuthenticationWebFilter implements WebFilter {
             try {
                 Claims claims = jwtService.parseAndValidateToken(token);
                 if (jwtService.isTokenType(claims, "ACCESS")) {
-                    String username = claims.getSubject();
+                    String subject = claims.getSubject();
+                    String username = claims.get(JwtService.CLAIM_USERNAME, String.class);
+                    Instant issuedAt = JwtService.extractIssuedAt(claims);
                     List<String> roles = extractRoles(claims);
 
                     List<SimpleGrantedAuthority> authorities = roles.stream()
@@ -60,13 +71,32 @@ public class JwtAuthenticationWebFilter implements WebFilter {
                             .map(SimpleGrantedAuthority::new)
                             .toList();
 
-                    UsernamePasswordAuthenticationToken auth =
-                            new UsernamePasswordAuthenticationToken(username, null, authorities);
+                    return tokenService.isTokenRevoked(token, subject, issuedAt)
+                            .onErrorReturn(false)
+                            .flatMap(revoked -> {
+                                if (Boolean.TRUE.equals(revoked)) {
+                                    log.warn("Rejected revoked JWT access token for subject: {}", SanitizeUtil.forLog(subject));
+                                    return chain.filter(exchange);
+                                }
 
-                    log.debug("Authenticated JWT user: {} with authorities: {}", username, authorities);
+                                UsernamePasswordAuthenticationToken auth =
+                                        new UsernamePasswordAuthenticationToken(subject, null, authorities);
+                                Map<String, Object> details = new HashMap<>();
+                                details.put(JwtService.CLAIM_USERNAME, username != null ? username : subject);
+                                if (claims.get(JwtService.CLAIM_UID) != null) {
+                                    details.put(JwtService.CLAIM_UID, claims.get(JwtService.CLAIM_UID));
+                                }
+                                if (claims.get(JwtService.CLAIM_FUSIONAUTH_ID) != null) {
+                                    details.put(JwtService.CLAIM_FUSIONAUTH_ID, claims.get(JwtService.CLAIM_FUSIONAUTH_ID));
+                                }
+                                auth.setDetails(details);
 
-                    return chain.filter(exchange)
-                            .contextWrite(ReactiveSecurityContextHolder.withAuthentication(auth));
+                                log.debug("Authenticated JWT subject: {} (username={}) with authorities: {}",
+                                        SanitizeUtil.forLog(subject), SanitizeUtil.forLog(username), authorities);
+
+                                return chain.filter(exchange)
+                                        .contextWrite(ReactiveSecurityContextHolder.withAuthentication(auth));
+                            });
                 }
             } catch (CustomException | JwtException | IllegalArgumentException e) {
                 log.warn("JWT authentication failed: {}", e.getMessage());

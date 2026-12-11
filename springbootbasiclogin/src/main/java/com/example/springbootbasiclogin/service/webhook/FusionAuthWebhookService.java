@@ -1,5 +1,6 @@
 package com.example.springbootbasiclogin.service.webhook;
 
+import com.example.springbootbasiclogin.util.SanitizeUtil;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
@@ -18,7 +19,7 @@ import java.util.Map;
 public class FusionAuthWebhookService {
 
     private final WebhookSecurityService webhookSecurityService;
-    private final WebhookEventService webhookEventService;
+    private final WebhookEventDispatcher webhookEventDispatcher;
     private final ObjectMapper objectMapper;
 
     /**
@@ -87,7 +88,7 @@ public class FusionAuthWebhookService {
 
         // ── 5. Timestamp Replay Protection ────────────────────────────────────
         if (createInstant > 0 && !webhookSecurityService.verifyTimestamp(createInstant)) {
-            log.warn("Webhook event {} rejected: timestamp too old or in the future", eventId);
+            log.warn("Webhook event {} rejected: timestamp too old or in the future", SanitizeUtil.forLog(eventId));
             return Mono.just(ResponseEntity.badRequest()
                     .body(Map.of("error", "Event timestamp outside acceptable window")));
         }
@@ -96,19 +97,22 @@ public class FusionAuthWebhookService {
         return webhookSecurityService.isEventAlreadyProcessed(eventId)
                 .flatMap(alreadyProcessed -> {
                     if (alreadyProcessed) {
-                        log.info("Webhook event {} already processed (idempotent), returning 200", eventId);
+                        log.info("Webhook event {} already processed (idempotent), returning 200",
+                                SanitizeUtil.forLog(eventId));
                         return Mono.just(ResponseEntity.ok(
                                 Map.of("status", "ok", "message", "Event already processed")));
                     }
 
-                    return webhookEventService.processEvent(eventType, userNode, eventId)
+                    return webhookEventDispatcher.dispatch(eventId, eventType, userNode)
                             .then(webhookSecurityService.recordProcessedEvent(eventId, eventType))
                             .then(Mono.fromCallable(() -> {
-                                log.info("Webhook event {} ({}) processed successfully", eventId, eventType);
+                                log.info("Webhook event {} ({}) processed successfully",
+                                        SanitizeUtil.forLog(eventId), SanitizeUtil.forLog(eventType));
                                 return ResponseEntity.ok(Map.of("status", "ok"));
                             }))
                             .onErrorResume(e -> {
-                                log.error("Error processing webhook event {} ({})", eventId, eventType, e);
+                                log.error("Error processing webhook event {} ({})",
+                                        SanitizeUtil.forLog(eventId), SanitizeUtil.forLog(eventType), e);
                                 return Mono.just(ResponseEntity.status(HttpStatus.INTERNAL_SERVER_ERROR)
                                         .body(Map.of("error", "Internal processing error")));
                             });
