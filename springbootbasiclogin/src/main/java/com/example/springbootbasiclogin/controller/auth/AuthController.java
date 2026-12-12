@@ -174,9 +174,7 @@ public class AuthController {
             ServerWebExchange exchange) {
         return socialAuthService.initiateOAuthSession(true)
                 .map(init -> {
-                    if (exchange != null && init.bindingToken() != null) {
-                        exchange.getResponse().addCookie(authCookieService.generateOAuthBindingCookie(init.bindingToken()));
-                    }
+                    authCookieService.setOAuthBindingCookie(exchange, init.bindingToken());
                     String redirectUrl = socialAuthService.getAuthorizeUrl(provider, init);
                     return ResponseEntity.status(HttpStatus.FOUND)
                             .location(URI.create(redirectUrl))
@@ -206,9 +204,7 @@ public class AuthController {
         String bindingCookie = authCookieService.extractOAuthBinding(exchange).orElse(null);
         return socialAuthService.handleCallback(code, state, bindingCookie)
                 .doOnNext(tokens -> {
-                    if (exchange != null) {
-                        exchange.getResponse().addCookie(authCookieService.generateClearOAuthBindingCookie());
-                    }
+                    authCookieService.clearOAuthBindingCookie(exchange);
                     authCookieService.setAuthCookies(exchange, tokens.getAccessToken(), tokens.getRefreshToken());
                 })
                 .map(BaseResponse::success);
@@ -222,9 +218,7 @@ public class AuthController {
         String bindingCookie = authCookieService.extractOAuthBinding(exchange).orElse(null);
         return socialAuthService.handleCallback(request.getCode(), request.getState(), bindingCookie)
                 .doOnNext(tokens -> {
-                    if (exchange != null) {
-                        exchange.getResponse().addCookie(authCookieService.generateClearOAuthBindingCookie());
-                    }
+                    authCookieService.clearOAuthBindingCookie(exchange);
                     authCookieService.setAuthCookies(exchange, tokens.getAccessToken(), tokens.getRefreshToken());
                 })
                 .map(BaseResponse::success);

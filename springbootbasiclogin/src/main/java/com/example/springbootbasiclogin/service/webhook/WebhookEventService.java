@@ -53,9 +53,10 @@ public class WebhookEventService {
         String userId = userNode.path("id").asText(null);
         String email = userNode.path("email").asText(null);
         String username = userNode.path("username").asText(null);
-        Long effectiveInstant = userNode.hasNonNull("lastUpdateInstant")
-                ? userNode.path("lastUpdateInstant").asLong()
-                : eventInstantMillis;
+        Long effectiveInstant = eventInstantMillis;
+        if (userNode.hasNonNull("lastUpdateInstant")) {
+            effectiveInstant = userNode.path("lastUpdateInstant").asLong();
+        }
 
         if (isBlank(userId) && isBlank(email)) {
             log.warn("Event {} user has neither id nor email, skipping", SanitizeUtil.forLog(eventId));
@@ -65,9 +66,9 @@ public class WebhookEventService {
         return switch (eventType) {
             case "user.create", "user.create.complete",
                  "user.registration.create", "user.registration.create.complete" ->
-                    handleUserCreateOrRegistration(userNode, userId, email, username, eventType, effectiveInstant);
+                    handleUserCreateOrRegistration(userNode, userId, email, username, effectiveInstant);
             case "user.email.verified", "user.identity.verified" ->
-                    handleUserVerified(userNode, userId, email, username, eventType, effectiveInstant);
+                    handleUserVerified(userNode, userId, email, username, effectiveInstant);
             case "user.deactivate" ->
                     handleUserDeactivate(userId, email, username, eventType, effectiveInstant);
             case "user.delete", "user.delete.complete" ->
@@ -84,7 +85,7 @@ public class WebhookEventService {
     }
 
     private Mono<Void> handleUserCreateOrRegistration(
-            JsonNode userNode, String userId, String email, String username, String eventType, Long eventInstant) {
+            JsonNode userNode, String userId, String email, String username, Long eventInstant) {
         String effectiveUsername = !isBlank(username) ? username : email;
         boolean active = userNode.path("active").asBoolean(true);
         boolean verified = userNode.path("verified").asBoolean(false);
@@ -97,7 +98,7 @@ public class WebhookEventService {
     }
 
     private Mono<Void> handleUserVerified(
-            JsonNode userNode, String userId, String email, String username, String eventType, Long eventInstant) {
+            JsonNode userNode, String userId, String email, String username, Long eventInstant) {
         String effectiveUsername = !isBlank(username) ? username : email;
         boolean active = userNode.path("active").asBoolean(true);
 

@@ -79,4 +79,24 @@ class WebhookOrderingAndSecurityTest {
         assertThat(deactivatedUser.isActive()).isFalse();
         verify(userRepository, never()).save(any());
     }
+
+    @Test
+    void processEventWithoutLastUpdateInstantAndNullEventInstantDoesNotThrowNpe() throws Exception {
+        Users user = new Users();
+        user.setId(11);
+        user.setFusionAuthUserId("fa-11");
+        user.setUsername("dave");
+        user.setActive(true);
+
+        when(userStubSyncHelper.upsertStub("fa-11", "dave", "dave@example.com", true, true, true, null))
+                .thenReturn(Mono.just(user));
+
+        JsonNode userWithoutTimestamp = objectMapper.readTree(
+                "{\"id\":\"fa-11\",\"username\":\"dave\",\"email\":\"dave@example.com\",\"active\":true}");
+
+        StepVerifier.create(webhookEventService.processEvent("user.email.verified", userWithoutTimestamp, "evt-no-ts"))
+                .verifyComplete();
+
+        verify(fusionAuthUserService).evictProfileCache("fa-11");
+    }
 }

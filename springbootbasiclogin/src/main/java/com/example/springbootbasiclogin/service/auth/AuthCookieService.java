@@ -104,6 +104,20 @@ public class AuthCookieService {
         }
     }
 
+    public void setOAuthBindingCookie(ServerWebExchange exchange, String bindingToken) {
+        ResponseCookie cookie = generateOAuthBindingCookie(bindingToken);
+        if (exchange != null && bindingToken != null && !bindingToken.isBlank()) {
+            exchange.getResponse().addCookie(cookie);
+        }
+    }
+
+    public void clearOAuthBindingCookie(ServerWebExchange exchange) {
+        ResponseCookie cookie = generateClearOAuthBindingCookie();
+        if (exchange != null) {
+            exchange.getResponse().addCookie(cookie);
+        }
+    }
+
     public void clearAuthCookies(ServerWebExchange exchange) {
         if (exchange == null) {
             return;

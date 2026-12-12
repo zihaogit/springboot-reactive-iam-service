@@ -63,6 +63,7 @@ public class UserServiceImpl implements UserService {
     /**
      * Keyset/cursor pagination avoiding expensive OFFSET scans on large user tables.
      */
+    @Override
     public Flux<UserResponse> findAllAfterCursor(int afterId, int size) {
         int limit = Math.min(Math.max(size, 1), 100);
         return hydrateUserList(userRepository.findAllAfterCursor(Math.max(afterId, 0), limit));

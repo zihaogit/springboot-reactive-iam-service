@@ -9,7 +9,7 @@ import io.jsonwebtoken.JwsHeader;
 import io.jsonwebtoken.JwtException;
 import io.jsonwebtoken.JwtParser;
 import io.jsonwebtoken.Jwts;
-import io.jsonwebtoken.LocatorAdapter;
+import io.jsonwebtoken.UnsupportedJwtException;
 import io.jsonwebtoken.security.Keys;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
@@ -119,11 +119,11 @@ public class JwtService {
                 : "iam-clients";
 
         this.jwtParser = Jwts.parser()
-                .keyLocator(new LocatorAdapter<Key>() {
-                    @Override
-                    protected Key locate(JwsHeader header) {
-                        return resolveVerificationKey(header);
+                .keyLocator(header -> {
+                    if (header instanceof JwsHeader jwsHeader) {
+                        return resolveVerificationKey(jwsHeader);
                     }
+                    throw new UnsupportedJwtException("Encrypted JWE tokens are not supported");
                 })
                 .requireIssuer(expectedIssuer)
                 .requireAudience(expectedAudience)
