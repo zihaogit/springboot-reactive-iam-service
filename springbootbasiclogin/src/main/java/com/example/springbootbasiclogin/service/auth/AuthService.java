@@ -14,18 +14,22 @@ import com.example.springbootbasiclogin.helper.RoleSyncHelper;
 import com.example.springbootbasiclogin.helper.UserStubSyncHelper;
 import com.example.springbootbasiclogin.repo.RoleRepository;
 import com.example.springbootbasiclogin.repo.UserRepository;
+import com.example.springbootbasiclogin.service.audit.SecurityAuditService;
 import com.example.springbootbasiclogin.service.fusionauth.FusionAuthUserService;
-import lombok.RequiredArgsConstructor;
+import com.example.springbootbasiclogin.service.jwt.JwtService;
+import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.security.core.userdetails.ReactiveUserDetailsService;
 import org.springframework.security.core.userdetails.User;
 import org.springframework.security.core.userdetails.UserDetails;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
 
+import java.util.Map;
+
 @Service
 @Slf4j
-@RequiredArgsConstructor
 public class AuthService implements ReactiveUserDetailsService {
 
     private final UserRepository userRepository;
@@ -37,8 +41,34 @@ public class AuthService implements ReactiveUserDetailsService {
     private final FusionAuthUserService fusionAuthUserService;
     private final UserStubSyncHelper userStubSyncHelper;
     private final RoleSyncHelper roleSyncHelper;
+    private final SecurityAuditService securityAuditService;
+    private final ObjectProvider<MeterRegistry> meterRegistryProvider;
 
-    // Find User + Roles using username required by reactive user details service
+    public AuthService(
+            UserRepository userRepository,
+            RoleRepository roleRepository,
+            LoginRateLimiterService loginRateLimiterService,
+            TokenService tokenService,
+            RegistrationService registrationService,
+            PasswordService passwordService,
+            FusionAuthUserService fusionAuthUserService,
+            UserStubSyncHelper userStubSyncHelper,
+            RoleSyncHelper roleSyncHelper,
+            SecurityAuditService securityAuditService,
+            ObjectProvider<MeterRegistry> meterRegistryProvider) {
+        this.userRepository = userRepository;
+        this.roleRepository = roleRepository;
+        this.loginRateLimiterService = loginRateLimiterService;
+        this.tokenService = tokenService;
+        this.registrationService = registrationService;
+        this.passwordService = passwordService;
+        this.fusionAuthUserService = fusionAuthUserService;
+        this.userStubSyncHelper = userStubSyncHelper;
+        this.roleSyncHelper = roleSyncHelper;
+        this.securityAuditService = securityAuditService;
+        this.meterRegistryProvider = meterRegistryProvider;
+    }
+
     @Override
     public Mono<UserDetails> findByUsername(String username) {
         return userRepository
@@ -55,21 +85,34 @@ public class AuthService implements ReactiveUserDetailsService {
     }
 
     public Mono<TokenResponse> loginUser(LoginRequest request) {
-        return loginRateLimiterService.isLocked(request.getUsername())
+        return loginUser(request, null);
+    }
+
+    public Mono<TokenResponse> loginUser(LoginRequest request, String clientIp) {
+        return loginRateLimiterService.isLocked(request.getUsername(), clientIp)
                 .flatMap(locked -> {
                     if (Boolean.TRUE.equals(locked)) {
-                        return Mono.error(new CustomException(AuthResponseCode.AUTH_000403_ACCESS_DENIED));
+                        recordLoginMetric("rate_limited");
+                        return securityAuditService.record(
+                                        "LOGIN_RATE_LIMITED", null, request.getUsername(), null, "BLOCKED", clientIp, Map.of())
+                                .then(Mono.error(new CustomException(AuthResponseCode.AUTH_000429_TOO_MANY_REQUESTS)));
                     }
                     return fusionAuthUserService.authenticate(request.getUsername(), request.getPassword())
                             .onErrorResume(CustomException.class, ex -> {
                                 if (ex.getAuthResponseCode() == AuthResponseCode.AUTH_000104_INVALID_AUTHENTICATION) {
-                                    return loginRateLimiterService.recordFailedAttempt(request.getUsername())
+                                    recordLoginMetric("invalid_credentials");
+                                    return loginRateLimiterService.recordFailedAttempt(request.getUsername(), clientIp)
+                                            .then(securityAuditService.record(
+                                                    "LOGIN_FAILED", null, request.getUsername(), null, "FAILURE", clientIp,
+                                                    Map.of("reason", ex.getAuthResponseCode().getCode())))
                                             .then(Mono.error(ex));
                                 }
+                                recordLoginMetric("error");
                                 return Mono.error(ex);
                             })
                             .flatMap(ciamProfile -> {
                                 if (!ciamProfile.isActive()) {
+                                    recordLoginMetric("inactive");
                                     return userStubSyncHelper.findLocalUser(
                                                     ciamProfile.getId(), ciamProfile.getEmail(), ciamProfile.getUsername())
                                             .flatMap(existing -> {
@@ -83,32 +126,45 @@ public class AuthService implements ReactiveUserDetailsService {
                                                 .then(roleRepository.findByUserId(savedUser.getId())
                                                         .map(Roles::getRole)
                                                         .collectList()
-                                                        .map(roles -> tokenService.buildTokenResponse(savedUser, roles))));
+                                                        .flatMap(roles -> {
+                                                            TokenResponse tokens = tokenService.buildTokenResponse(savedUser, roles);
+                                                            recordLoginMetric("success");
+                                                            return securityAuditService.record(
+                                                                            "LOGIN_SUCCESS",
+                                                                            JwtService.resolveSubject(savedUser),
+                                                                            savedUser.getUsername(),
+                                                                            JwtService.resolveSubject(savedUser),
+                                                                            "SUCCESS",
+                                                                            clientIp,
+                                                                            Map.of("roles", roles))
+                                                                    .thenReturn(tokens);
+                                                        })));
                             });
                 });
     }
 
+    /**
+     * Treats FusionAuth as Source of Truth for email verification status:
+     * if FusionAuth reports verified=true, login succeeds and heals any stale local verified=false stub.
+     */
     private Mono<Users> syncAndVerifyForLogin(FusionAuthUserProfile ciamProfile) {
         return userStubSyncHelper.findLocalUser(ciamProfile.getId(), ciamProfile.getEmail(), ciamProfile.getUsername())
                 .flatMap(existing -> {
-                    if (!existing.isVerified() && !ciamProfile.isVerified()) {
-                        return Mono.error(new CustomException(AuthResponseCode.AUTH_000202_INVALID_VERIFICATION_LINK));
+                    boolean effectivelyVerified = ciamProfile.isVerified() || existing.isVerified();
+                    if (!effectivelyVerified) {
+                        return Mono.<Users>error(new CustomException(AuthResponseCode.AUTH_000202_INVALID_VERIFICATION_LINK));
                     }
-                    if (!existing.isVerified()) {
-                        return Mono.error(new CustomException(AuthResponseCode.AUTH_000202_INVALID_VERIFICATION_LINK));
-                    }
-                    return syncOnSuccessfulLogin(ciamProfile);
+                    return syncOnSuccessfulLogin(ciamProfile, effectivelyVerified);
                 })
                 .switchIfEmpty(Mono.defer(() -> {
-                    // User created directly in FusionAuth (JIT self-healing stub creation)
                     if (!ciamProfile.isVerified()) {
                         return Mono.error(new CustomException(AuthResponseCode.AUTH_000202_INVALID_VERIFICATION_LINK));
                     }
-                    return syncOnSuccessfulLogin(ciamProfile);
+                    return syncOnSuccessfulLogin(ciamProfile, true);
                 }));
     }
 
-    private Mono<Users> syncOnSuccessfulLogin(FusionAuthUserProfile ciamProfile) {
+    private Mono<Users> syncOnSuccessfulLogin(FusionAuthUserProfile ciamProfile, boolean verified) {
         String effectiveUsername = ciamProfile.getUsername() != null
                 ? ciamProfile.getUsername()
                 : ciamProfile.getEmail();
@@ -117,7 +173,7 @@ public class AuthService implements ReactiveUserDetailsService {
                         effectiveUsername,
                         ciamProfile.getEmail(),
                         true,
-                        ciamProfile.isVerified(),
+                        verified,
                         true)
                 .flatMap(savedUser -> userStubSyncHelper.ensureRoles(
                                 savedUser.getId(), ciamProfile.getRoles(), roleSyncHelper)
@@ -152,14 +208,24 @@ public class AuthService implements ReactiveUserDetailsService {
         return passwordService.resetPassword(resetPasswordRequest);
     }
 
-    /**
-     * Logs out the user by revoking active JWTs in Redis without altering account-enabled state.
-     */
     public Mono<String> logout(String principalKey) {
         return userRepository.findByFusionAuthUserId(principalKey)
-                .switchIfEmpty(userRepository.findByUsername(principalKey))
+                .switchIfEmpty(Mono.defer(() -> userRepository.findByUsername(principalKey)))
                 .switchIfEmpty(Mono.error(new CustomException(AuthResponseCode.AUTH_000110_USER_NOT_REGISTERED)))
                 .flatMap(user -> tokenService.revokeUserTokens(user)
+                        .then(securityAuditService.record(
+                                "LOGOUT",
+                                JwtService.resolveSubject(user),
+                                user.getUsername(),
+                                "SUCCESS",
+                                Map.of()))
                         .thenReturn("Logout successful"));
+    }
+
+    private void recordLoginMetric(String outcome) {
+        MeterRegistry registry = meterRegistryProvider.getIfAvailable();
+        if (registry != null) {
+            registry.counter("auth_login_attempts_total", "outcome", outcome).increment();
+        }
     }
 }

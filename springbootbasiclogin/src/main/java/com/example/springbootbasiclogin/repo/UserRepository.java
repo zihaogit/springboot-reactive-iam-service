@@ -36,4 +36,13 @@ public interface UserRepository extends ReactiveCrudRepository<Users, Integer> {
 
     @Query("SELECT * FROM users ORDER BY id LIMIT :limit OFFSET :offset")
     Flux<Users> findAllPaginated(int limit, long offset);
+
+    /**
+     * Keyset (cursor) pagination avoiding O(N) OFFSET scans on deep pages.
+     */
+    @Query("SELECT * FROM users WHERE id > :afterId ORDER BY id ASC LIMIT :limit")
+    Flux<Users> findAllAfterCursor(int afterId, int limit);
+
+    @Query("SELECT * FROM users WHERE fusionauth_user_id IS NOT NULL AND active = true ORDER BY id ASC LIMIT :limit OFFSET :offset")
+    Flux<Users> findActiveLinkedUsers(int limit, long offset);
 }

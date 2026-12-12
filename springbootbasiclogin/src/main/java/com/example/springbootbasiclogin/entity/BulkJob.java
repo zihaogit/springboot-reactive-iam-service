@@ -6,6 +6,7 @@ import lombok.Setter;
 import org.springframework.data.annotation.Id;
 import org.springframework.data.annotation.PersistenceCreator;
 import org.springframework.data.annotation.Transient;
+import org.springframework.data.annotation.Version;
 import org.springframework.data.domain.Persistable;
 import org.springframework.data.relational.core.mapping.Column;
 import org.springframework.data.relational.core.mapping.Table;
@@ -52,13 +53,20 @@ public class BulkJob implements Persistable<String> {
     @Column("payload_json")
     private String payloadJson;
 
+    @Column("updated_at")
+    private ZonedDateTime updatedAt;
+
+    @Version
+    @Column("version")
+    private Long version;
+
     @Transient
     private boolean newRecord = true;
 
     @PersistenceCreator
     public BulkJob(String jobId, String idempotencyKey, String status, String submittedBy, ZonedDateTime submittedAt,
                    ZonedDateTime completedAt, int totalRecords, int successCount, int failCount,
-                   boolean continueOnError, String payloadJson) {
+                   boolean continueOnError, String payloadJson, ZonedDateTime updatedAt, Long version) {
         this.jobId = jobId;
         this.idempotencyKey = idempotencyKey;
         this.status = status;
@@ -70,6 +78,8 @@ public class BulkJob implements Persistable<String> {
         this.failCount = failCount;
         this.continueOnError = continueOnError;
         this.payloadJson = payloadJson;
+        this.updatedAt = updatedAt;
+        this.version = version;
         this.newRecord = false;
     }
 
@@ -80,6 +90,7 @@ public class BulkJob implements Persistable<String> {
         this.status = status;
         this.submittedBy = submittedBy;
         this.submittedAt = submittedAt;
+        this.updatedAt = submittedAt;
         this.totalRecords = totalRecords;
         this.continueOnError = continueOnError;
         this.payloadJson = payloadJson;

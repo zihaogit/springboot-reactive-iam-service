@@ -1,5 +1,6 @@
 package com.example.springbootbasiclogin.controller.internal;
 
+import com.example.springbootbasiclogin.repo.OutboxEventRepository;
 import com.example.springbootbasiclogin.repo.ProcessedWebhookEventRepository;
 import com.example.springbootbasiclogin.repo.RoleRepository;
 import com.example.springbootbasiclogin.repo.UserRepository;
@@ -28,6 +29,7 @@ import java.util.Map;
 public class InternalJobController {
 
     private final ProcessedWebhookEventRepository webhookEventRepository;
+    private final OutboxEventRepository outboxEventRepository;
     private final UserRepository userRepository;
     private final RoleRepository roleRepository;
     private final BulkJobService bulkJobService;
@@ -144,5 +146,21 @@ public class InternalJobController {
         log.info("Job [reconcile-ciam-users]: starting CIAM drift reconciliation");
         return ciamReconciliationService.reconcileRecentChanges()
                 .map(ResponseEntity::ok);
+    }
+
+    /**
+     * Job 6: Purges published Transactional Outbox events older than 7 days to prevent table bloat.
+     */
+    @PostMapping("/purge-outbox-events")
+    public Mono<ResponseEntity<Map<String, Object>>> purgeOutboxEvents() {
+        ZonedDateTime cutoff = ZonedDateTime.now().minusDays(7);
+        return outboxEventRepository.purgePublishedOlderThan(cutoff)
+                .defaultIfEmpty(0L)
+                .map(deleted -> ResponseEntity.ok(Map.<String, Object>of(
+                        "status", "SUCCESS",
+                        "job", "purge-outbox-events",
+                        "deletedRecords", deleted,
+                        "cutoffTime", cutoff.toString()
+                )));
     }
 }

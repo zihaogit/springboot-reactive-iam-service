@@ -1,80 +1,115 @@
 {
   "info": {
     "_postman_id": "a1b2c3d4-e5f6-7890-abcd-ef1234567890",
-    "name": "Webflux Assignment",
-    "description": "API collection for Spring Boot WebFlux basic auth with email OTP verification and JWT tokens.\n\nFlow:\n1. Register with email \u2192 OTP is logged in app console (mail.host=log)\n2. Verify email with GET /auths/verify-email?verifyOTP={otp}\n3. Login with Basic Auth header \u2192 returns JWT access & refresh tokens\n4. Use Bearer token or Basic Auth to call user endpoints\n5. Forget password \u2192 GET token from logs \u2192 POST /auths/reset-password\n\nOTP expires in 5 minutes.\n\nPre-seeded Accounts:\n- Admin (ADMIN): admin / admin12345\n- John Doe (USER): JohnDoe / kX9#mQ2$vL7p",
+    "name": "Spring Boot Reactive IAM Service",
+    "description": "API collection for Spring Boot WebFlux Reactive IAM Service (RS256 JWKS, FusionAuth CIAM SoT, PostgreSQL thin stubs, Redis Lua OTP & rate limiting, Transactional Outbox + encrypted chunked Kafka bulk loading, and internal management port 8081).\n\nQuick Flow:\n1. Inspect public RS256 signing keys via GET /.well-known/jwks.json\n2. Register with POST /auths/register (username, password, email) -> OTP is logged to console or delivered to MailDev (http://localhost:1080)\n3. Verify email with scoped GET /auths/verify-email?email={{email}}&verifyOTP={{verifyOTP}}\n4. Login via Basic Auth or JSON body -> auto-populates RS256 accessToken & refreshToken\n5. Call /users/* with Bearer token (or /users/cursor for keyset pagination)\n6. Rotate tokens with POST /auths/refresh (token family reuse detection active)\n7. Trigger /internal/jobs/* with X-Internal-Job-Token header (set internalJobToken from your local .env)\n8. Submit chunked encrypted bulk jobs via POST /api/users/bulk and poll GET /api/jobs/{{jobId}}\n9. Check Actuator health probes and Prometheus metrics on {{managementBaseUrl}} (http://localhost:8081)\n\nSet local credentials (basicAuthPass, johnAuthPass, password, newPassword, internalJobToken) in the Local Postman environment before running.",
     "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
   },
   "variable": [
     {
       "key": "baseUrl",
-      "value": "http://localhost:8080"
+      "value": "http://localhost:8080",
+      "description": "Main IAM service HTTP base URL."
+    },
+    {
+      "key": "managementBaseUrl",
+      "value": "http://localhost:8081",
+      "description": "Internal Actuator management port base URL (health probes and Prometheus metrics)."
     },
     {
       "key": "username",
-      "value": "alice"
+      "value": "alice",
+      "description": "Username for registration and single user load."
     },
     {
       "key": "password",
-      "value": "<set-password>"
+      "value": "<set-password>",
+      "description": "Password for registration and single user load. Override in your Local environment."
+    },
+    {
+      "key": "newPassword",
+      "value": "<set-new-password>",
+      "description": "New password for reset-password and change-password requests. Override in your Local environment."
     },
     {
       "key": "email",
-      "value": "alice@example.com"
-    },
-    {
-      "key": "role",
-      "value": "USER"
+      "value": "alice@example.com",
+      "description": "Email address for registration, scoped OTP verification, and forgot-password."
     },
     {
       "key": "verifyOTP",
       "value": "123456",
-      "description": "6-digit OTP from app logs. Update before running Verify Email."
+      "description": "6-digit OTP from app logs or MailDev. Update before running Verify Email."
     },
     {
       "key": "verificationToken",
       "value": "",
-      "description": "UUID token from app logs after Forget Password. Update before running Reset Password."
+      "description": "UUID reset token from app logs or MailDev after Forget Password. Update before running Reset Password."
     },
     {
       "key": "accessToken",
       "value": "",
-      "description": "Populated after Login. Use as Bearer token."
+      "description": "RS256 JWT access token auto-populated after Login or Refresh."
     },
     {
       "key": "refreshToken",
       "value": "",
-      "description": "Populated after Login. Use in Refresh Token request."
+      "description": "JWT refresh token auto-populated after Login or Refresh."
     },
     {
       "key": "userId",
-      "value": "16",
-      "description": "User ID for user-management endpoints (16 = John Doe)."
+      "value": "1",
+      "description": "Target user ID for /users endpoints. Update using IDs returned from /users/me or /users/all."
+    },
+    {
+      "key": "afterId",
+      "value": "0",
+      "description": "Keyset cursor ID for GET /users/cursor?afterId=...&size=..."
+    },
+    {
+      "key": "page",
+      "value": "0",
+      "description": "Zero-based page index for GET /users/all."
+    },
+    {
+      "key": "pageSize",
+      "value": "50",
+      "description": "Page size for GET /users/all and GET /users/cursor."
     },
     {
       "key": "basicAuthUser",
       "value": "admin",
-      "description": "Admin username for Basic Auth."
+      "description": "Seeded ADMIN username for Basic Auth or JSON login."
     },
     {
       "key": "basicAuthPass",
       "value": "<set-admin-password>",
-      "description": "Admin password for Basic Auth."
+      "description": "Seeded ADMIN password. Set in your Local Postman environment."
     },
     {
       "key": "johnAuthUser",
       "value": "JohnDoe",
-      "description": "Pre-seeded USER role account username."
+      "description": "Seeded USER role account username."
     },
     {
       "key": "johnAuthPass",
       "value": "<set-user-password>",
-      "description": "Pre-seeded USER role account password."
+      "description": "Seeded USER role account password. Set in your Local Postman environment."
+    },
+    {
+      "key": "internalJobToken",
+      "value": "<set-internal-job-token>",
+      "description": "Service-to-service X-Internal-Job-Token value matching INTERNAL_JOB_TOKEN in local .env."
     },
     {
       "key": "authCode",
       "value": "paste-auth-code-here",
       "description": "Authorization code returned in redirect query parameter from FusionAuth callback."
+    },
+    {
+      "key": "oauthState",
+      "value": "paste-oauth-state-here",
+      "description": "OAuth2 state parameter returned by GET /auths/social/url (auto-populated by test script)."
     },
     {
       "key": "jobId",
@@ -84,7 +119,7 @@
     {
       "key": "idempotencyKey",
       "value": "test-bulk-001",
-      "description": "Optional idempotency key for bulk load deduplication."
+      "description": "Optional X-Idempotency-Key header for bulk load deduplication."
     }
   ],
   "item": [
@@ -92,35 +127,69 @@
       "name": "Auth",
       "item": [
         {
-          "name": "Register (email only)",
-          "request": {
-            "method": "POST",
-            "header": [
-              {
-                "key": "Content-Type",
-                "value": "application/json"
+          "name": "Get JWKS Public Keys (/.well-known/jwks.json)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('JWKS endpoint returns 200 with RSA RS256 key', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const json = pm.response.json();",
+                  "    pm.expect(json.keys).to.be.an('array').that.is.not.empty;",
+                  "    const key = json.keys[0];",
+                  "    pm.expect(key.kty).to.eql('RSA');",
+                  "    pm.expect(key.alg).to.eql('RS256');",
+                  "    pm.expect(key.use).to.eql('sig');",
+                  "    pm.expect(key.kid).to.be.a('string').and.not.be.empty;",
+                  "    pm.expect(key.n).to.be.a('string').and.not.be.empty;",
+                  "    pm.expect(key.e).to.be.a('string').and.not.be.empty;",
+                  "});"
+                ],
+                "type": "text/javascript"
               }
-            ],
-            "body": {
-              "mode": "raw",
-              "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\",\n  \"role\": \"{{role}}\",\n  \"email\": \"{{email}}\"\n}"
-            },
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
             "url": {
-              "raw": "{{baseUrl}}/auths/register",
+              "raw": "{{baseUrl}}/.well-known/jwks.json",
               "host": [
                 "{{baseUrl}}"
               ],
               "path": [
-                "auths",
-                "register"
+                ".well-known",
+                "jwks.json"
               ]
             },
-            "description": "Register a new user with email. A 6-digit OTP is sent via email (or logged to console when mail.host=log).\n\nRequired fields: username, password, role, email.\nIf the user already exists but is unverified, a new OTP is re-sent."
+            "description": "Public RFC 7517 JSON Web Key Set (JWKS) exposing active and rotated RS256 RSA public keys for downstream JWT verification."
           },
           "response": []
         },
         {
-          "name": "Register (email + phone)",
+          "name": "Register",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Registration succeeds', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const json = pm.response.json();",
+                  "    pm.expect(json.resultCode).to.eql('0');",
+                  "    if (json.result && json.result.id) {",
+                  "        pm.collectionVariables.set('userId', String(json.result.id));",
+                  "        if (pm.environment.name) {",
+                  "            pm.environment.set('userId', String(json.result.id));",
+                  "        }",
+                  "    }",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "method": "POST",
             "header": [
@@ -131,7 +200,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\",\n  \"role\": \"{{role}}\",\n  \"email\": \"{{email}}\",\n  \"phone\": \"+60123456789\"\n}"
+              "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\",\n  \"email\": \"{{email}}\"\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/auths/register",
@@ -143,7 +212,7 @@
                 "register"
               ]
             },
-            "description": "Register with both email and phone. Email is required. The phone field is stored but OTP is still sent via email channel."
+            "description": "Register a new standard USER account. Required fields: username, password, email (role is always assigned server-side as USER). Dispatches an email-scoped 6-digit OTP via Outbox/Kafka to MailDev (http://localhost:1080) or app logs (AUTH_MAIL_PROVIDER=log)."
           },
           "response": []
         },
@@ -159,7 +228,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\",\n  \"role\": \"{{role}}\",\n  \"email\": \"{{email}}\"\n}"
+              "raw": "{\n  \"username\": \"{{username}}\",\n  \"password\": \"{{password}}\",\n  \"email\": \"{{email}}\"\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/auths/register",
@@ -171,17 +240,32 @@
                 "register"
               ]
             },
-            "description": "Re-send the verification OTP for an unverified user.\n\nCalling POST /auths/register with an existing username that is not yet verified will regenerate and re-send the OTP. Check app logs for the new OTP."
+            "description": "Re-send the scoped verification OTP for an existing unverified user. Calling POST /auths/register with an existing unverified username regenerates the 6-digit OTP and resets the verification attempt counter."
           },
           "response": []
         },
         {
-          "name": "Verify Email",
+          "name": "Verify Email (Scoped Email + OTP)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Email verification succeeds', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const json = pm.response.json();",
+                  "    pm.expect(json.resultCode).to.eql('0');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{baseUrl}}/auths/verify-email?verifyOTP={{verifyOTP}}",
+              "raw": "{{baseUrl}}/auths/verify-email?email={{email}}&verifyOTP={{verifyOTP}}",
               "host": [
                 "{{baseUrl}}"
               ],
@@ -191,13 +275,18 @@
               ],
               "query": [
                 {
+                  "key": "email",
+                  "value": "{{email}}",
+                  "description": "Registered email address (required for email-scoped atomic Redis Lua OTP verification)."
+                },
+                {
                   "key": "verifyOTP",
                   "value": "{{verifyOTP}}",
-                  "description": "6-digit OTP from app logs or MailDev inbox."
+                  "description": "6-digit OTP from app logs or MailDev inbox (max 5 failed attempts before eviction)."
                 }
               ]
             },
-            "description": "Verify the user's email using the 6-digit OTP received after registration.\n\nUpdate the `verifyOTP` collection variable with the OTP from app logs before sending."
+            "description": "Verify the user's email using both the registered email address and the 6-digit OTP received after registration.\n\nBoth `email` and `verifyOTP` are required; email-less OTP lookups are rejected by Redis Lua verification to prevent collisions and brute force."
           },
           "response": []
         },
@@ -210,9 +299,18 @@
                 "exec": [
                   "if (pm.response.code === 200) {",
                   "    const json = pm.response.json();",
-                  "    if (json.result) {",
+                  "    if (json.result && json.result.accessToken) {",
                   "        pm.collectionVariables.set('accessToken', json.result.accessToken);",
                   "        pm.collectionVariables.set('refreshToken', json.result.refreshToken);",
+                  "        if (pm.environment.name) {",
+                  "            pm.environment.set('accessToken', json.result.accessToken);",
+                  "            pm.environment.set('refreshToken', json.result.refreshToken);",
+                  "        }",
+                  "        pm.test('Login returned RS256 accessToken and refreshToken', function () {",
+                  "            pm.expect(json.resultCode).to.eql('0');",
+                  "            pm.expect(json.result.accessToken).to.be.a('string').and.not.be.empty;",
+                  "            pm.expect(json.result.refreshToken).to.be.a('string').and.not.be.empty;",
+                  "        });",
                   "    }",
                   "}"
                 ],
@@ -248,7 +346,7 @@
                 "login"
               ]
             },
-            "description": "Login via HTTP Basic Auth header as Admin (admin / admin12345). Returns JWT accessToken and refreshToken."
+            "description": "Login via HTTP Basic Auth header as Admin (configure basicAuthUser and basicAuthPass in your Local Postman environment). Returns RS256 JWT accessToken and refreshToken and sets HttpOnly auth cookies."
           },
           "response": []
         },
@@ -261,9 +359,18 @@
                 "exec": [
                   "if (pm.response.code === 200) {",
                   "    const json = pm.response.json();",
-                  "    if (json.result) {",
+                  "    if (json.result && json.result.accessToken) {",
                   "        pm.collectionVariables.set('accessToken', json.result.accessToken);",
                   "        pm.collectionVariables.set('refreshToken', json.result.refreshToken);",
+                  "        if (pm.environment.name) {",
+                  "            pm.environment.set('accessToken', json.result.accessToken);",
+                  "            pm.environment.set('refreshToken', json.result.refreshToken);",
+                  "        }",
+                  "        pm.test('USER login returned accessToken and refreshToken', function () {",
+                  "            pm.expect(json.resultCode).to.eql('0');",
+                  "            pm.expect(json.result.accessToken).to.be.a('string').and.not.be.empty;",
+                  "            pm.expect(json.result.refreshToken).to.be.a('string').and.not.be.empty;",
+                  "        });",
                   "    }",
                   "}"
                 ],
@@ -299,7 +406,7 @@
                 "login"
               ]
             },
-            "description": "Login as seeded USER role account (John Doe: JohnDoe / kX9#mQ2$vL7p) via HTTP Basic Auth header. Returns JWT accessToken and refreshToken."
+            "description": "Login as seeded USER role account via HTTP Basic Auth header (configure johnAuthUser and johnAuthPass in your Local Postman environment). Returns RS256 JWT accessToken and refreshToken."
           },
           "response": []
         },
@@ -312,9 +419,13 @@
                 "exec": [
                   "if (pm.response.code === 200) {",
                   "    const json = pm.response.json();",
-                  "    if (json.result) {",
+                  "    if (json.result && json.result.accessToken) {",
                   "        pm.collectionVariables.set('accessToken', json.result.accessToken);",
                   "        pm.collectionVariables.set('refreshToken', json.result.refreshToken);",
+                  "        if (pm.environment.name) {",
+                  "            pm.environment.set('accessToken', json.result.accessToken);",
+                  "            pm.environment.set('refreshToken', json.result.refreshToken);",
+                  "        }",
                   "    }",
                   "}"
                 ],
@@ -344,12 +455,12 @@
                 "login"
               ]
             },
-            "description": "Login via JSON request body. Returns JWT accessToken and refreshToken."
+            "description": "Login via JSON request body. Returns RS256 JWT accessToken and refreshToken."
           },
           "response": []
         },
         {
-          "name": "Refresh Token",
+          "name": "Refresh Token (Atomic Rotation)",
           "event": [
             {
               "listen": "test",
@@ -357,9 +468,18 @@
                 "exec": [
                   "if (pm.response.code === 200) {",
                   "    const json = pm.response.json();",
-                  "    if (json.result) {",
+                  "    if (json.result && json.result.accessToken) {",
                   "        pm.collectionVariables.set('accessToken', json.result.accessToken);",
                   "        pm.collectionVariables.set('refreshToken', json.result.refreshToken);",
+                  "        if (pm.environment.name) {",
+                  "            pm.environment.set('accessToken', json.result.accessToken);",
+                  "            pm.environment.set('refreshToken', json.result.refreshToken);",
+                  "        }",
+                  "        pm.test('Refresh rotated tokens successfully', function () {",
+                  "            pm.expect(json.resultCode).to.eql('0');",
+                  "            pm.expect(json.result.accessToken).to.be.a('string').and.not.be.empty;",
+                  "            pm.expect(json.result.refreshToken).to.be.a('string').and.not.be.empty;",
+                  "        });",
                   "    }",
                   "}"
                 ],
@@ -389,7 +509,7 @@
                 "refresh"
               ]
             },
-            "description": "Exchange a valid refresh token for a new access token + refresh token pair.\n\nUpdate the `refreshToken` collection variable with the refresh token returned from Login."
+            "description": "Atomically exchange a valid refresh token for a rotated accessToken + refreshToken pair.\n\nReusing a previously rotated refresh token triggers token-family reuse detection and revokes all active tokens for that user."
           },
           "response": []
         },
@@ -415,7 +535,7 @@
                 }
               ]
             },
-            "description": "Request a password reset for the given email address.\n\nA reset `verificationToken` (UUID) is sent via email or logged to the console. Copy it into the `verificationToken` collection variable, then use Reset Password."
+            "description": "Request a password reset for the given email address (returns a generic anti-enumeration response).\n\nA reset `verificationToken` (UUID, SHA-256 hashed in Redis) is dispatched asynchronously via Outbox/Kafka to MailDev or app logs. Copy it into `verificationToken`, then run Reset Password."
           },
           "response": []
         },
@@ -431,7 +551,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"verificationToken\": \"{{verificationToken}}\",\n  \"password\": \"newSecret123\"\n}"
+              "raw": "{\n  \"verificationToken\": \"{{verificationToken}}\",\n  \"password\": \"{{newPassword}}\"\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/auths/reset-password",
@@ -443,12 +563,27 @@
                 "reset-password"
               ]
             },
-            "description": "Reset the user's password using the verificationToken UUID from the Forget Password step.\n\nUpdate the `verificationToken` collection variable with the UUID from app logs before sending."
+            "description": "Reset the user's password in FusionAuth using the verificationToken UUID from Forget Password, and immediately revoke all existing user JWTs and refresh tokens."
           },
           "response": []
         },
         {
           "name": "Logout",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Logout succeeds', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const json = pm.response.json();",
+                  "    pm.expect(json.resultCode).to.eql('0');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "auth": {
               "type": "bearer",
@@ -472,7 +607,7 @@
                 "logout"
               ]
             },
-            "description": "Logout the authenticated user. Revokes active JWTs in Redis without modifying account-enabled status."
+            "description": "Logout the authenticated user. Revokes active JWTs in Redis, broadcasts revocation to L1 Caffeine caches via Redis Pub/Sub, and clears auth cookies."
           },
           "response": []
         }
@@ -483,6 +618,22 @@
       "item": [
         {
           "name": "Get current user (/users/me)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Current user profile returned', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const json = pm.response.json();",
+                  "    pm.expect(json.resultCode).to.eql('0');",
+                  "    pm.expect(json.result).to.be.an('object');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "auth": {
               "type": "bearer",
@@ -506,7 +657,7 @@
                 "me"
               ]
             },
-            "description": "Get the currently authenticated user's profile hydrated from FusionAuth/Redis."
+            "description": "Get the currently authenticated user's profile hydrated from FusionAuth with single-flight Redis caching."
           },
           "response": []
         },
@@ -549,7 +700,60 @@
           "response": []
         },
         {
+          "name": "Change current user password (/users/me/change-password)",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"currentPassword\": \"{{password}}\",\n  \"newPassword\": \"{{newPassword}}\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/users/me/change-password",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "users",
+                "me",
+                "change-password"
+              ]
+            },
+            "description": "Change the currently authenticated user's password in FusionAuth and immediately revoke all active JWT sessions."
+          },
+          "response": []
+        },
+        {
           "name": "Get all users (ADMIN)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('User list returned', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json()).to.be.an('array');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "auth": {
               "type": "bearer",
@@ -564,16 +768,28 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{baseUrl}}/users/all",
+              "raw": "{{baseUrl}}/users/all?page={{page}}&size={{pageSize}}",
               "host": [
                 "{{baseUrl}}"
               ],
               "path": [
                 "users",
                 "all"
+              ],
+              "query": [
+                {
+                  "key": "page",
+                  "value": "{{page}}",
+                  "description": "Zero-based page index (default 0)."
+                },
+                {
+                  "key": "size",
+                  "value": "{{pageSize}}",
+                  "description": "Page size (default 50)."
+                }
               ]
             },
-            "description": "List all registered users. Supports optional ?q= query string backed by FusionAuth search. Requires ADMIN role."
+            "description": "Offset-paginated list of registered users. Supports optional ?q= query string backed by FusionAuth search. Requires ADMIN role."
           },
           "response": []
         },
@@ -593,7 +809,7 @@
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{baseUrl}}/users/all?q=John",
+              "raw": "{{baseUrl}}/users/all?q=John&page={{page}}&size={{pageSize}}",
               "host": [
                 "{{baseUrl}}"
               ],
@@ -605,10 +821,74 @@
                 {
                   "key": "q",
                   "value": "John"
+                },
+                {
+                  "key": "page",
+                  "value": "{{page}}"
+                },
+                {
+                  "key": "size",
+                  "value": "{{pageSize}}"
                 }
               ]
             },
             "description": "Search users by FusionAuth profile/identity fields via ?q=. Requires ADMIN role."
+          },
+          "response": []
+        },
+        {
+          "name": "Get users by keyset cursor (/users/cursor, ADMIN)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Keyset cursor page returned', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const users = pm.response.json();",
+                  "    pm.expect(users).to.be.an('array');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{baseUrl}}/users/cursor?afterId={{afterId}}&size={{pageSize}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "users",
+                "cursor"
+              ],
+              "query": [
+                {
+                  "key": "afterId",
+                  "value": "{{afterId}}",
+                  "description": "Return users with id > afterId (default 0 for first page)."
+                },
+                {
+                  "key": "size",
+                  "value": "{{pageSize}}",
+                  "description": "Maximum number of users to return (default 50)."
+                }
+              ]
+            },
+            "description": "Keyset/cursor-paginated user listing (id > afterId ORDER BY id ASC LIMIT size) avoiding OFFSET degradation on large tables. Requires ADMIN role."
           },
           "response": []
         },
@@ -642,7 +922,7 @@
                 }
               ]
             },
-            "description": "Get a single user by id. Requires USER or ADMIN role."
+            "description": "Get a single user by id. Requires USER (own profile) or ADMIN role."
           },
           "response": []
         },
@@ -686,7 +966,51 @@
                 }
               ]
             },
-            "description": "Partial update of user fields in FusionAuth. Null/omitted fields are skipped. Requires USER or ADMIN role."
+            "description": "Partial update of user fields in FusionAuth. Null/omitted fields are skipped. Requires USER (own profile) or ADMIN role."
+          },
+          "response": []
+        },
+        {
+          "name": "Change user password by id",
+          "request": {
+            "auth": {
+              "type": "bearer",
+              "bearer": [
+                {
+                  "key": "token",
+                  "value": "{{accessToken}}",
+                  "type": "string"
+                }
+              ]
+            },
+            "method": "PUT",
+            "header": [
+              {
+                "key": "Content-Type",
+                "value": "application/json"
+              }
+            ],
+            "body": {
+              "mode": "raw",
+              "raw": "{\n  \"currentPassword\": \"{{password}}\",\n  \"newPassword\": \"{{newPassword}}\"\n}"
+            },
+            "url": {
+              "raw": "{{baseUrl}}/users/change-password?userId={{userId}}",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "users",
+                "change-password"
+              ],
+              "query": [
+                {
+                  "key": "userId",
+                  "value": "{{userId}}"
+                }
+              ]
+            },
+            "description": "Change password for a user by id in FusionAuth and revoke existing tokens. Requires USER (own account) or ADMIN role."
           },
           "response": []
         },
@@ -723,22 +1047,43 @@
             "description": "Delete a user in FusionAuth and PostgreSQL and revoke tokens. Requires ADMIN role."
           },
           "response": []
-        },
+        }
+      ]
+    },
+    {
+      "name": "Internal Jobs (CronJob Token)",
+      "description": "Maintenance and reconciliation endpoints invoked by Kubernetes CronJobs using the dedicated X-Internal-Job-Token header (constant-time checked against INTERNAL_JOB_TOKEN). Also accessible with an ADMIN Bearer JWT.",
+      "item": [
         {
-          "name": "Trigger CIAM Drift Reconciliation (ADMIN)",
+          "name": "Reconcile CIAM Users",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('CIAM reconciliation succeeded or skipped due to lock', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const json = pm.response.json();",
+                  "    pm.expect(json.job).to.eql('reconcile-ciam-users');",
+                  "    pm.expect(json.status).to.be.oneOf(['SUCCESS', 'SKIPPED_LOCKED']);",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "auth": {
-              "type": "bearer",
-              "bearer": [
-                {
-                  "key": "token",
-                  "value": "{{accessToken}}",
-                  "type": "string"
-                }
-              ]
+              "type": "noauth"
             },
             "method": "POST",
-            "header": [],
+            "header": [
+              {
+                "key": "X-Internal-Job-Token",
+                "value": "{{internalJobToken}}",
+                "description": "Matches INTERNAL_JOB_TOKEN in your local .env (or omit and use ADMIN Bearer JWT)."
+              }
+            ],
             "url": {
               "raw": "{{baseUrl}}/internal/jobs/reconcile-ciam-users",
               "host": [
@@ -750,7 +1095,227 @@
                 "reconcile-ciam-users"
               ]
             },
-            "description": "Reconciles PostgreSQL thin stubs and Redis caches with recently modified FusionAuth users. Requires ADMIN role."
+            "description": "Reconciles PostgreSQL thin stubs and Redis caches with recently modified FusionAuth users using a distributed Redis lock and durable Postgres watermark."
+          },
+          "response": []
+        },
+        {
+          "name": "Cleanup Expired OTPs",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('OTP cleanup job succeeded', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const json = pm.response.json();",
+                  "    pm.expect(json.status).to.eql('SUCCESS');",
+                  "    pm.expect(json.job).to.eql('cleanup-otps');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Internal-Job-Token",
+                "value": "{{internalJobToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/internal/jobs/cleanup-otps",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "internal",
+                "jobs",
+                "cleanup-otps"
+              ]
+            },
+            "description": "No-op CronJob verification endpoint (OTPs and password-reset tokens expire automatically via Redis TTL)."
+          },
+          "response": []
+        },
+        {
+          "name": "Purge Webhook Events (>30d)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Purge webhook events succeeded', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const json = pm.response.json();",
+                  "    pm.expect(json.status).to.eql('SUCCESS');",
+                  "    pm.expect(json.job).to.eql('purge-webhook-events');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Internal-Job-Token",
+                "value": "{{internalJobToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/internal/jobs/purge-webhook-events",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "internal",
+                "jobs",
+                "purge-webhook-events"
+              ]
+            },
+            "description": "Purges processed FusionAuth webhook idempotency records older than 30 days."
+          },
+          "response": []
+        },
+        {
+          "name": "Cleanup Unverified Users (>7d)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Cleanup unverified users succeeded', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const json = pm.response.json();",
+                  "    pm.expect(json.status).to.eql('SUCCESS');",
+                  "    pm.expect(json.job).to.eql('cleanup-unverified-users');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Internal-Job-Token",
+                "value": "{{internalJobToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/internal/jobs/cleanup-unverified-users",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "internal",
+                "jobs",
+                "cleanup-unverified-users"
+              ]
+            },
+            "description": "Prunes abandoned unverified accounts older than 7 days from FusionAuth and PostgreSQL."
+          },
+          "response": []
+        },
+        {
+          "name": "Cleanup Stuck Bulk Jobs (>30m)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Cleanup stuck bulk jobs succeeded', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const json = pm.response.json();",
+                  "    pm.expect(json.status).to.eql('SUCCESS');",
+                  "    pm.expect(json.job).to.eql('cleanup-stuck-bulk-jobs');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Internal-Job-Token",
+                "value": "{{internalJobToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/internal/jobs/cleanup-stuck-bulk-jobs",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "internal",
+                "jobs",
+                "cleanup-stuck-bulk-jobs"
+              ]
+            },
+            "description": "Sweeper/Reaper marking orphaned bulk jobs stuck in PROCESSING longer than 30 minutes as FAILED."
+          },
+          "response": []
+        },
+        {
+          "name": "Purge Outbox Events (>7d)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Purge outbox events succeeded', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const json = pm.response.json();",
+                  "    pm.expect(json.status).to.eql('SUCCESS');",
+                  "    pm.expect(json.job).to.eql('purge-outbox-events');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "auth": {
+              "type": "noauth"
+            },
+            "method": "POST",
+            "header": [
+              {
+                "key": "X-Internal-Job-Token",
+                "value": "{{internalJobToken}}"
+              }
+            ],
+            "url": {
+              "raw": "{{baseUrl}}/internal/jobs/purge-outbox-events",
+              "host": [
+                "{{baseUrl}}"
+              ],
+              "path": [
+                "internal",
+                "jobs",
+                "purge-outbox-events"
+              ]
+            },
+            "description": "Purges published Transactional Outbox events older than 7 days to prevent table bloat."
           },
           "response": []
         }
@@ -758,10 +1323,32 @@
     },
     {
       "name": "Social Login",
-      "description": "Endpoints for FusionAuth Identity Provider Federation (Google, Facebook, X/Twitter, etc.)",
+      "description": "Endpoints for FusionAuth Identity Provider Federation (Google, Facebook, X/Twitter) with OAuth2 PKCE (S256), OIDC nonce, and state validation.",
       "item": [
         {
           "name": "Get Google Login URL",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Social URL returns PKCE S256 challenge and state', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    const json = pm.response.json();",
+                  "    pm.expect(json.resultCode).to.eql('0');",
+                  "    pm.expect(json.result.state).to.be.a('string').and.not.be.empty;",
+                  "    pm.expect(json.result.codeChallengeMethod).to.eql('S256');",
+                  "    pm.expect(json.result.authorizeUrl).to.include('code_challenge=');",
+                  "    pm.collectionVariables.set('oauthState', json.result.state);",
+                  "    if (pm.environment.name) {",
+                  "        pm.environment.set('oauthState', json.result.state);",
+                  "    }",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "method": "GET",
             "header": [],
@@ -782,12 +1369,31 @@
                 }
               ]
             },
-            "description": "Returns the authorize URL with idp_hint set for Google."
+            "description": "Returns the authorize URL with idp_hint for Google, OAuth2 state, and PKCE S256 codeChallenge. Auto-saves `oauthState`."
           },
           "response": []
         },
         {
           "name": "Get Facebook Login URL",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const json = pm.response.json();",
+                  "    if (json.result && json.result.state) {",
+                  "        pm.collectionVariables.set('oauthState', json.result.state);",
+                  "        if (pm.environment.name) {",
+                  "            pm.environment.set('oauthState', json.result.state);",
+                  "        }",
+                  "    }",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "method": "GET",
             "header": [],
@@ -808,12 +1414,31 @@
                 }
               ]
             },
-            "description": "Returns the authorize URL with idp_hint set for Facebook."
+            "description": "Returns the authorize URL with idp_hint set for Facebook, OAuth2 state, and PKCE S256 codeChallenge."
           },
           "response": []
         },
         {
           "name": "Get X / Twitter Login URL",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const json = pm.response.json();",
+                  "    if (json.result && json.result.state) {",
+                  "        pm.collectionVariables.set('oauthState', json.result.state);",
+                  "        if (pm.environment.name) {",
+                  "            pm.environment.set('oauthState', json.result.state);",
+                  "        }",
+                  "    }",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "method": "GET",
             "header": [],
@@ -834,7 +1459,7 @@
                 }
               ]
             },
-            "description": "Returns the authorize URL with idp_hint mapped to Twitter."
+            "description": "Returns the authorize URL with idp_hint mapped to X/Twitter, OAuth2 state, and PKCE S256 codeChallenge."
           },
           "response": []
         },
@@ -860,7 +1485,7 @@
                 }
               ]
             },
-            "description": "HTTP 302 redirect to FusionAuth/Google OAuth screen."
+            "description": "HTTP 302 redirect to FusionAuth/Google OAuth screen with PKCE S256, OIDC nonce, and browser state-binding cookie."
           },
           "response": []
         },
@@ -886,7 +1511,7 @@
                 }
               ]
             },
-            "description": "HTTP 302 redirect to FusionAuth/Facebook login screen."
+            "description": "HTTP 302 redirect to FusionAuth/Facebook login screen with PKCE S256, OIDC nonce, and browser state-binding cookie."
           },
           "response": []
         },
@@ -912,17 +1537,38 @@
                 }
               ]
             },
-            "description": "HTTP 302 redirect to FusionAuth/X login screen."
+            "description": "HTTP 302 redirect to FusionAuth/X login screen with PKCE S256, OIDC nonce, and browser state-binding cookie."
           },
           "response": []
         },
         {
           "name": "Social Callback (GET)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const json = pm.response.json();",
+                  "    if (json.result && json.result.accessToken) {",
+                  "        pm.collectionVariables.set('accessToken', json.result.accessToken);",
+                  "        pm.collectionVariables.set('refreshToken', json.result.refreshToken);",
+                  "        if (pm.environment.name) {",
+                  "            pm.environment.set('accessToken', json.result.accessToken);",
+                  "            pm.environment.set('refreshToken', json.result.refreshToken);",
+                  "        }",
+                  "    }",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{baseUrl}}/auths/social/callback?code={{authCode}}",
+              "raw": "{{baseUrl}}/auths/social/callback?code={{authCode}}&state={{oauthState}}",
               "host": [
                 "{{baseUrl}}"
               ],
@@ -935,15 +1581,41 @@
                 {
                   "key": "code",
                   "value": "{{authCode}}"
+                },
+                {
+                  "key": "state",
+                  "value": "{{oauthState}}",
+                  "description": "Required OAuth2 state value issued by /auths/social/url or /auths/social/login."
                 }
               ]
             },
-            "description": "Standard browser redirect callback with auth code in query param."
+            "description": "Standard browser redirect callback exchanging `code` and required `state` (with PKCE code_verifier & OIDC nonce validation) for IAM RS256 tokens."
           },
           "response": []
         },
         {
           "name": "Social Callback (POST JSON)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "if (pm.response.code === 200) {",
+                  "    const json = pm.response.json();",
+                  "    if (json.result && json.result.accessToken) {",
+                  "        pm.collectionVariables.set('accessToken', json.result.accessToken);",
+                  "        pm.collectionVariables.set('refreshToken', json.result.refreshToken);",
+                  "        if (pm.environment.name) {",
+                  "            pm.environment.set('accessToken', json.result.accessToken);",
+                  "            pm.environment.set('refreshToken', json.result.refreshToken);",
+                  "        }",
+                  "    }",
+                  "}"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "method": "POST",
             "header": [
@@ -954,7 +1626,7 @@
             ],
             "body": {
               "mode": "raw",
-              "raw": "{\n  \"code\": \"{{authCode}}\"\n}"
+              "raw": "{\n  \"code\": \"{{authCode}}\",\n  \"state\": \"{{oauthState}}\"\n}"
             },
             "url": {
               "raw": "{{baseUrl}}/auths/social/callback",
@@ -967,15 +1639,15 @@
                 "callback"
               ]
             },
-            "description": "SPA / Mobile app endpoint sending auth code in JSON body."
+            "description": "SPA / Mobile app endpoint sending OAuth2 `code` and required `state` in JSON body."
           },
           "response": []
         }
       ]
     },
     {
-      "name": "Bulk Load (Kafka)",
-      "description": "Endpoints for bulk user load via asynchronous UUID pattern with Kafka processing.\n\nFlow:\n1. POST /api/users/bulk with ADMIN Basic Auth -> 202 Accepted + jobId\n2. GET /api/jobs/{jobId} to poll status -> ACCEPTED -> PROCESSING -> COMPLETED/PARTIAL/FAILED\n3. Check Kafka-UI at http://localhost:8085 for message flow\n\nSingle Load comparison:\n- POST /api/users -> 201 Created (synchronous, no Kafka)\n\nSee docs/architecture/bulk-vs-single-load.md for architecture details.",
+      "name": "Bulk Load (Chunked Outbox + Kafka)",
+      "description": "Endpoints for dual-lane user loading:\n- Single Load: POST /api/users -> 201 Created (synchronous reactive, public)\n- Bulk Load: POST /api/users/bulk -> 202 Accepted + jobId (ADMIN Bearer JWT). Atomically persists bulk_jobs + bulk_job_items + AES-256-GCM encrypted chunks into outbox_events (chunk size configured by BULK_CHUNK_SIZE, default 25). OutboxPublisherWorker relays chunks to Kafka (`bulk-jobs`) with zero plaintext passwords in DB or Kafka.\n- Poll status: GET /api/jobs/{{jobId}} -> ACCEPTED -> PROCESSING -> COMPLETED / PARTIALLY_COMPLETED / FAILED\n- Monitor Kafka topics at http://localhost:8085",
       "item": [
         {
           "name": "Single User Load",
@@ -1001,12 +1673,12 @@
                 "users"
               ]
             },
-            "description": "Single Load lane: Synchronous/Reactive user creation via POST /api/users.\n\nReturns 201 Created with the user object. This endpoint is public (no Admin role required).\n\nRequest Body:\n- username (required)\n- password (required)\n- email (required, valid email format)"
+            "description": "Single Load lane: Synchronous/Reactive user creation via POST /api/users.\n\nReturns 201 Created with the user object. Public endpoint.\n\nRequest Body:\n- username (required)\n- password (required)\n- email (required, valid email format)"
           },
           "response": []
         },
         {
-          "name": "Submit Bulk Job",
+          "name": "Submit Bulk Job (Chunked + Idempotent)",
           "event": [
             {
               "listen": "test",
@@ -1015,8 +1687,11 @@
                   "if (pm.response.code === 202) {",
                   "    const json = pm.response.json();",
                   "    pm.collectionVariables.set('jobId', json.jobId);",
+                  "    if (pm.environment.name) {",
+                  "        pm.environment.set('jobId', json.jobId);",
+                  "    }",
                   "    pm.test('Bulk job accepted - jobId saved', function () {",
-                  "        pm.expect(json.jobId).to.be.a('string');",
+                  "        pm.expect(json.jobId).to.be.a('string').and.not.be.empty;",
                   "        pm.expect(json.status).to.eql('ACCEPTED');",
                   "    });",
                   "}"
@@ -1063,7 +1738,7 @@
                 "bulk"
               ]
             },
-            "description": "Bulk Load lane: Asynchronous UUID pattern (ADMIN only).\n\nReturns 202 Accepted with a jobId UUID immediately. The job is dispatched to Kafka (profile=kafka) or processed in-memory (profile=!kafka).\n\nHeaders:\n- X-Idempotency-Key (optional): Prevents duplicate job submission on retry.\n\nRequest Body:\n- options.continueOnError (boolean): If true, processing continues even if some records fail.\n- records[]: Array of user objects (max 500).\n  - clientRefId (optional): Your reference ID for tracing.\n  - username (required)\n  - password (required, min 6 chars)\n  - email (required, valid format)\n\nRequires: Basic Auth with ADMIN credentials.\nThe test script auto-saves the returned jobId to the collection variable."
+            "description": "Bulk Load lane: Asynchronous UUID pattern (ADMIN Bearer JWT required).\n\nReturns 202 Accepted with a jobId UUID immediately. Records are split into chunks (BULK_CHUNK_SIZE, default 25) with AES-256-GCM encrypted passwords, persisted atomically with `bulk_jobs`, `bulk_job_items`, and `outbox_events`, and relayed to Kafka (`bulk-jobs`) by `OutboxPublisherWorker` (or processed in-memory when profile=!kafka).\n\nHeaders:\n- X-Idempotency-Key (optional): Prevents duplicate job submission on retry.\n\nRequest Body:\n- options.continueOnError (boolean): If true, processing continues even if some records fail.\n- records[]: Array of user objects (max 500; username, password >= 6 chars, valid email)."
           },
           "response": []
         },
@@ -1077,8 +1752,11 @@
                   "if (pm.response.code === 202) {",
                   "    const json = pm.response.json();",
                   "    pm.collectionVariables.set('jobId', json.jobId);",
+                  "    if (pm.environment.name) {",
+                  "        pm.environment.set('jobId', json.jobId);",
+                  "    }",
                   "    pm.test('Bulk job accepted - jobId saved', function () {",
-                  "        pm.expect(json.jobId).to.be.a('string');",
+                  "        pm.expect(json.jobId).to.be.a('string').and.not.be.empty;",
                   "        pm.expect(json.status).to.eql('ACCEPTED');",
                   "    });",
                   "}"
@@ -1120,7 +1798,7 @@
                 "bulk"
               ]
             },
-            "description": "Same as Submit Bulk Job but without X-Idempotency-Key header. Each call creates a new job regardless of payload."
+            "description": "Same as Submit Bulk Job but without X-Idempotency-Key header. Each call creates a new chunked bulk job."
           },
           "response": []
         },
@@ -1136,6 +1814,9 @@
                   "    if (pm.response.code === 202) {",
                   "        const json = pm.response.json();",
                   "        pm.collectionVariables.set('jobId', json.jobId);",
+                  "        if (pm.environment.name) {",
+                  "            pm.environment.set('jobId', json.jobId);",
+                  "        }",
                   "    }",
                   "});"
                 ],
@@ -1176,7 +1857,7 @@
                 "bulk"
               ]
             },
-            "description": "Tests bulk load with intentional validation errors: blank username, short password, invalid email. With continueOnError=true, the valid record should still be processed. Check job status for row-level errors."
+            "description": "Tests bulk load with intentional validation errors: blank username, short password (<6 chars), invalid email. Expects 400 Bad Request from Jakarta @Valid validation (or 202 with row-level errors)."
           },
           "response": []
         },
@@ -1223,7 +1904,7 @@
                 "{{jobId}}"
               ]
             },
-            "description": "Poll the status of a bulk job by jobId (ADMIN only).\n\nUpdate the jobId collection variable first (auto-populated by Submit Bulk Job test script).\n\nResponse fields:\n- jobId: UUID of the job\n- status: ACCEPTED | PROCESSING | COMPLETED | PARTIAL | FAILED\n- submittedBy: Admin username\n- submittedAt / completedAt: Timestamps\n- totalRecords / successCount / failCount: Counters\n- errors[]: Row-level error details with index, clientRefId, field, message"
+            "description": "Poll the status of a bulk job by jobId (ADMIN Bearer JWT required).\n\nResponse fields:\n- jobId: UUID of the job\n- status: ACCEPTED | PROCESSING | COMPLETED | PARTIALLY_COMPLETED | FAILED\n- submittedBy: Admin username\n- submittedAt / completedAt: Timestamps\n- totalRecords / successCount / failCount: Counters\n- errors[]: Row-level error details with index, clientRefId, field, message"
           },
           "response": []
         },
@@ -1275,7 +1956,7 @@
                 "bulk"
               ]
             },
-            "description": "Negative test: Attempt bulk load with a USER role account. Should return 401/403 Forbidden."
+            "description": "Negative test: Login as John Doe (USER role) first, then attempt bulk load. Expects 403 Forbidden (or 401 if unauthenticated)."
           },
           "response": []
         }
@@ -1285,7 +1966,156 @@
       "name": "Monitoring & Error Smoke Tests",
       "item": [
         {
-          "name": "1. Parameter Validation Error (AUTH-000101 -> 400)",
+          "name": "1. Actuator Liveness Probe (port 8081)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Liveness probe is UP', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json().status).to.eql('UP');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{managementBaseUrl}}/actuator/health/liveness",
+              "host": [
+                "{{managementBaseUrl}}"
+              ],
+              "path": [
+                "actuator",
+                "health",
+                "liveness"
+              ]
+            },
+            "description": "Kubernetes liveness probe served on internal management port 8081 ({{managementBaseUrl}})."
+          },
+          "response": []
+        },
+        {
+          "name": "2. Actuator Readiness Probe (port 8081)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Readiness probe is UP', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json().status).to.eql('UP');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{managementBaseUrl}}/actuator/health/readiness",
+              "host": [
+                "{{managementBaseUrl}}"
+              ],
+              "path": [
+                "actuator",
+                "health",
+                "readiness"
+              ]
+            },
+            "description": "Kubernetes readiness probe (readinessState, r2dbc, redis, fusionAuth) served on internal management port 8081 ({{managementBaseUrl}})."
+          },
+          "response": []
+        },
+        {
+          "name": "3. Actuator Health Summary (port 8081)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Actuator health is UP', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.json().status).to.eql('UP');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{managementBaseUrl}}/actuator/health",
+              "host": [
+                "{{managementBaseUrl}}"
+              ],
+              "path": [
+                "actuator",
+                "health"
+              ]
+            },
+            "description": "Overall Actuator health endpoint served on internal management port 8081."
+          },
+          "response": []
+        },
+        {
+          "name": "4. Actuator Prometheus Metrics (port 8081)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Prometheus scrape endpoint returns metrics', function () {",
+                  "    pm.response.to.have.status(200);",
+                  "    pm.expect(pm.response.text()).to.include('# TYPE');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
+          "request": {
+            "method": "GET",
+            "header": [],
+            "url": {
+              "raw": "{{managementBaseUrl}}/actuator/prometheus",
+              "host": [
+                "{{managementBaseUrl}}"
+              ],
+              "path": [
+                "actuator",
+                "prometheus"
+              ]
+            },
+            "description": "Scrape Prometheus metrics endpoint on internal management port 8081 ({{managementBaseUrl}}) to verify auth_errors_total, auth_login_attempts_total, bulk_jobs_submitted_total, and JVM/WebFlux metrics."
+          },
+          "response": []
+        },
+        {
+          "name": "5. Parameter Validation Error (AUTH-000101 -> 400)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Returns 400 with AUTH-000101', function () {",
+                  "    pm.response.to.have.status(400);",
+                  "    const json = pm.response.json();",
+                  "    pm.expect(json.resultCode).to.eql('AUTH-000101');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "method": "POST",
             "header": [
@@ -1313,7 +2143,20 @@
           "response": []
         },
         {
-          "name": "2. Invalid Credentials / Password (AUTH-000104 -> 400)",
+          "name": "6. Invalid Credentials / Password (AUTH-000104 -> 400)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Returns 400 with AUTH-000104 (or 429 if rate-limited)', function () {",
+                  "    pm.expect(pm.response.code).to.be.oneOf([400, 429]);",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "method": "POST",
             "header": [
@@ -1336,17 +2179,32 @@
                 "login"
               ]
             },
-            "description": "Trigger AUTH-000104 by submitting wrong password. Expect 400 with traceId."
+            "description": "Trigger AUTH-000104 by submitting wrong password. Expect 400 with traceId (or 429 after repeated failures)."
           },
           "response": []
         },
         {
-          "name": "3. Unauthorized Access Missing Token (AUTH-000401 -> 401)",
+          "name": "7. Unauthorized Access Missing Token (AUTH-000401 -> 401)",
+          "event": [
+            {
+              "listen": "test",
+              "script": {
+                "exec": [
+                  "pm.test('Returns 401 with AUTH-000401', function () {",
+                  "    pm.response.to.have.status(401);",
+                  "    const json = pm.response.json();",
+                  "    pm.expect(json.resultCode).to.eql('AUTH-000401');",
+                  "});"
+                ],
+                "type": "text/javascript"
+              }
+            }
+          ],
           "request": {
             "method": "GET",
             "header": [],
             "url": {
-              "raw": "{{baseUrl}}/users?userId=1",
+              "raw": "{{baseUrl}}/users?userId={{userId}}",
               "host": [
                 "{{baseUrl}}"
               ],
@@ -1356,30 +2214,11 @@
               "query": [
                 {
                   "key": "userId",
-                  "value": "1"
+                  "value": "{{userId}}"
                 }
               ]
             },
             "description": "Trigger AUTH-000401 by calling protected /users without Authorization header."
-          },
-          "response": []
-        },
-        {
-          "name": "4. Actuator Prometheus Error Metric (auth_errors_total)",
-          "request": {
-            "method": "GET",
-            "header": [],
-            "url": {
-              "raw": "{{baseUrl}}/actuator/prometheus",
-              "host": [
-                "{{baseUrl}}"
-              ],
-              "path": [
-                "actuator",
-                "prometheus"
-              ]
-            },
-            "description": "Scrape Prometheus metrics endpoint to verify auth_errors_total counter incremented."
           },
           "response": []
         }

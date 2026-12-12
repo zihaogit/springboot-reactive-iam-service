@@ -6,6 +6,7 @@ import lombok.NoArgsConstructor;
 
 /**
  * Durable Kafka message envelope for verified FusionAuth webhook events.
+ * Carries {@code eventInstantMillis} for monotonic ordering guards on consumers.
  */
 @Data
 @NoArgsConstructor
@@ -16,4 +17,9 @@ public class WebhookEventMessage {
     private String eventType;
     private String userKey;
     private String userJson;
+    private Long eventInstantMillis;
+
+    public WebhookEventMessage(String eventId, String eventType, String userKey, String userJson) {
+        this(eventId, eventType, userKey, userJson, null);
+    }
 }

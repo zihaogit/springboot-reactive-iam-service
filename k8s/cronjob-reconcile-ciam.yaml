@@ -26,6 +26,12 @@ spec:
             - name: curl-trigger
               image: curlimages/curl:8.10.1
               imagePullPolicy: IfNotPresent
+              env:
+                - name: INTERNAL_JOB_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: springboot-iam-secrets
+                      key: INTERNAL_JOB_TOKEN
               command:
                 - /bin/sh
                 - -c
@@ -34,6 +40,7 @@ spec:
                   echo "[$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Triggering CIAM drift reconciliation job..."
                   RESPONSE=$(curl -s -S -f -X POST \
                     -H "Content-Type: application/json" \
+                    -H "X-Internal-Job-Token: ${INTERNAL_JOB_TOKEN}" \
                     http://springboot-iam-service.default.svc.cluster.local:8080/internal/jobs/reconcile-ciam-users)
                   echo "[$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Response: $RESPONSE"
               resources:

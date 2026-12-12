@@ -3,20 +3,35 @@
 # Copy this file to application.yml or supply these variables in your environment/.env
 # ==============================================================================
 
+server:
+  port: ${SERVER_PORT:8080}
+  shutdown: graceful
+
 spring:
   application:
     name: iam-service
+  lifecycle:
+    timeout-per-shutdown-phase: 30s
   profiles:
     active: ${SPRING_PROFILES_ACTIVE:kafka}
   r2dbc:
     username: ${POSTGRES_USER:postgres}
     password: ${POSTGRES_PASSWORD}
     url: r2dbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5432}/${POSTGRES_DB:security_assignment}
+    pool:
+      enabled: true
+      initial-size: ${R2DBC_POOL_INITIAL_SIZE:5}
+      max-size: ${R2DBC_POOL_MAX_SIZE:20}
+      max-idle-time: ${R2DBC_POOL_MAX_IDLE_TIME:10m}
+      max-life-time: ${R2DBC_POOL_MAX_LIFE_TIME:30m}
+      max-acquire-time: ${R2DBC_POOL_MAX_ACQUIRE_TIME:5s}
+      validation-query: SELECT 1
   flyway:
+    enabled: ${FLYWAY_ENABLED:true}
     username: ${spring.r2dbc.username}
     password: ${spring.r2dbc.password}
     url: jdbc:postgresql://${POSTGRES_HOST:localhost}:${POSTGRES_PORT:5432}/${POSTGRES_DB:security_assignment}
-    locations: ${FLYWAY_LOCATIONS:classpath:db/migration/common}
+    locations: ${FLYWAY_LOCATIONS:classpath:db/migration/common,classpath:db/migration/dev}
     baseline-on-migrate: true
   data:
     redis:
@@ -26,6 +41,8 @@ spring:
       port: ${REDIS_PORT:6379}
       password: ${REDIS_PASSWORD}
       timeout: 2000ms
+      lettuce:
+        shutdown-timeout: 200ms
   jackson:
     time-zone: ${APP_TIMEZONE:Asia/Singapore}
   main:
@@ -53,6 +70,8 @@ logging:
         security: INFO
 
 management:
+  server:
+    port: ${MANAGEMENT_SERVER_PORT:8081}
   endpoints:
     web:
       exposure:
@@ -60,13 +79,35 @@ management:
   endpoint:
     health:
       show-details: when_authorized
+      probes:
+        enabled: true
+      group:
+        readiness:
+          include: readinessState,r2dbc,redis,fusionAuth
+        liveness:
+          include: livenessState
+  metrics:
+    tags:
+      application: ${spring.application.name:iam-service}
+    distribution:
+      percentiles-histogram:
+        http.server.requests: true
+        http.client.requests: true
+        r2dbc.query: true
   tracing:
-    service-name: iam-service
     sampling:
       probability: ${TRACING_PROBABILITY:1.0}
-  zipkin:
+    export:
+      otlp:
+        enabled: ${OTLP_TRACING_ENABLED:false}
+      zipkin:
+        enabled: ${ZIPKIN_TRACING_ENABLED:true}
+        endpoint: ${ZIPKIN_ENDPOINT:http://localhost:9411/api/v2/spans}
+  opentelemetry:
     tracing:
-      endpoint: ${ZIPKIN_ENDPOINT:http://localhost:9411/api/v2/spans}
+      export:
+        otlp:
+          endpoint: ${OTLP_TRACING_ENDPOINT:}
 
 springdoc:
   swagger-ui:
@@ -79,14 +120,43 @@ auth:
   otp-expiry: ${AUTH_OTP_EXPIRY:300s}
   reset-token-expiry: ${AUTH_RESET_TOKEN_EXPIRY:900s}
   mail-config:
-    provider: log
-    from: noreply@yourdomain.com
-    name: XXX Company
+    provider: ${AUTH_MAIL_PROVIDER:log}
+    from: ${AUTH_MAIL_FROM:noreply@yourdomain.com}
+    name: ${AUTH_MAIL_NAME:XXX Company}
   jwt:
     secret: ${JWT_SECRET}
-    issuer: springboot-basiclogin
-    access-token-ttl: ${JWT_ACCESS_TOKEN_TTL:2h}
+    algorithm: ${JWT_ALGORITHM:RS256}
+    key-id: ${JWT_KEY_ID:iam-key-1}
+    private-key-pem: ${JWT_PRIVATE_KEY_PEM:}
+    public-key-pem: ${JWT_PUBLIC_KEY_PEM:}
+    issuer: ${JWT_ISSUER:springboot-basiclogin}
+    audience: ${JWT_AUDIENCE:iam-clients}
+    access-token-ttl: ${JWT_ACCESS_TOKEN_TTL:15m}
     refresh-token-ttl: ${JWT_REFRESH_TOKEN_TTL:24h}
+    revocation-fail-closed: ${JWT_REVOCATION_FAIL_CLOSED:true}
+  internal-job:
+    token: ${INTERNAL_JOB_TOKEN:}
+  bulk:
+    encryption-key: ${BULK_ENCRYPTION_KEY:}
+    chunk-size: ${BULK_CHUNK_SIZE:25}
+  outbox:
+    enabled: ${OUTBOX_ENABLED:true}
+    poll-interval-ms: ${OUTBOX_POLL_INTERVAL_MS:1000}
+    batch-size: ${OUTBOX_BATCH_SIZE:50}
+    max-attempts: ${OUTBOX_MAX_ATTEMPTS:8}
+  resilience:
+    fusionauth:
+      failure-rate-threshold: ${R4J_FA_FAILURE_RATE:50}
+      slow-call-rate-threshold: ${R4J_FA_SLOW_CALL_RATE:50}
+      slow-call-duration-ms: ${R4J_FA_SLOW_CALL_MS:2500}
+      sliding-window-size: ${R4J_FA_SLIDING_WINDOW:20}
+      minimum-number-of-calls: ${R4J_FA_MIN_CALLS:10}
+      wait-duration-in-open-state-seconds: ${R4J_FA_WAIT_OPEN_SEC:20}
+      permitted-calls-in-half-open-state: ${R4J_FA_HALF_OPEN_CALLS:5}
+      max-concurrent-calls: ${R4J_FA_MAX_CONCURRENT:64}
+      retry-max-attempts: ${R4J_FA_RETRY_ATTEMPTS:3}
+      retry-wait-ms: ${R4J_FA_RETRY_WAIT_MS:200}
+      timeout-ms: ${R4J_FA_TIMEOUT_MS:5000}
   fusionauth:
     base-url: ${FUSIONAUTH_URL:http://localhost:9011}
     client-id: ${FUSIONAUTH_CLIENT_ID}
@@ -115,18 +185,38 @@ spring:
     consumer:
       group-id: ${KAFKA_CONSUMER_GROUP:bulk-job-group}
       auto-offset-reset: earliest
-      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
-      value-deserializer: org.springframework.kafka.support.serializer.JsonDeserializer
-      properties:
-        spring.json.trusted.packages: "com.example.springbootbasiclogin.*,java.util.*,java.lang.*"
-    producer:
-      key-serializer: org.apache.kafka.common.serialization.StringSerializer
-      value-serializer: org.springframework.kafka.support.serializer.JsonSerializer
 
 app:
   kafka:
+    partitions: ${KAFKA_PARTITIONS:3}
+    replication-factor: ${KAFKA_REPLICATION_FACTOR:1}
+    groups:
+      bulk: ${KAFKA_BULK_CONSUMER_GROUP:bulk-job-group}
+      webhooks: ${KAFKA_WEBHOOK_CONSUMER_GROUP:webhook-event-group}
+      notifications: ${KAFKA_NOTIFICATION_CONSUMER_GROUP:email-notification-group}
     topics:
       bulk-jobs: ${KAFKA_TOPIC_BULK_JOBS:bulk-jobs}
       bulk-jobs-dlq: ${KAFKA_TOPIC_BULK_JOBS_DLQ:bulk-jobs-dead-letter}
       fusionauth-events: ${KAFKA_TOPIC_FUSIONAUTH_EVENTS:fusionauth-events}
       fusionauth-events-dlq: ${KAFKA_TOPIC_FUSIONAUTH_EVENTS_DLQ:fusionauth-events-dead-letter}
+      email-notifications: ${KAFKA_TOPIC_EMAIL_NOTIFICATIONS:email-notifications}
+      email-notifications-dlq: ${KAFKA_TOPIC_EMAIL_NOTIFICATIONS_DLQ:email-notifications-dead-letter}
+
+---
+# Production Profile Configuration (enable via SPRING_PROFILES_ACTIVE=kafka,prod)
+spring:
+  config:
+    activate:
+      on-profile: prod
+  flyway:
+    locations: ${FLYWAY_LOCATIONS:classpath:db/migration/common}
+
+logging:
+  structured:
+    format:
+      console: ecs
+
+management:
+  tracing:
+    sampling:
+      probability: ${TRACING_PROBABILITY:0.1}

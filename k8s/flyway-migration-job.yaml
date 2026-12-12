@@ -1,0 +1,54 @@
+# Pre-deploy Flyway database migration Job
+# Run before rolling out new Deployment replicas (app pods set FLYWAY_ENABLED=false)
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: springboot-iam-flyway-migrate
+  namespace: default
+  labels:
+    app: springboot-iam-migration
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 300
+  ttlSecondsAfterFinished: 3600
+  template:
+    metadata:
+      labels:
+        app: springboot-iam-migration
+    spec:
+      restartPolicy: OnFailure
+      containers:
+        - name: flyway-migrator
+          image: springboot-reactive-iam-service:1.0.0
+          imagePullPolicy: IfNotPresent
+          envFrom:
+            - secretRef:
+                name: springboot-iam-secrets
+          env:
+            - name: SPRING_PROFILES_ACTIVE
+              value: "prod"
+            - name: FLYWAY_ENABLED
+              value: "true"
+            - name: SPRING_MAIN_WEB_APPLICATION_TYPE
+              value: "none"
+            - name: OUTBOX_ENABLED
+              value: "false"
+          command:
+            - /bin/sh
+            - -c
+            - |
+              java -XX:MaxRAMPercentage=75.0 \
+                -Dspring.main.web-application-type=none \
+                -Dspring.flyway.enabled=true \
+                org.springframework.boot.loader.launch.JarLauncher
+          resources:
+            requests:
+              cpu: 200m
+              memory: 256Mi
+            limits:
+              cpu: 500m
+              memory: 512Mi
+          securityContext:
+            allowPrivilegeEscalation: false
+            runAsNonRoot: true
+            runAsUser: 10001

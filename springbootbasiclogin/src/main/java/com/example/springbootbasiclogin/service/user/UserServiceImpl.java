@@ -9,13 +9,16 @@ import com.example.springbootbasiclogin.entity.Users;
 import com.example.springbootbasiclogin.exception.CustomException;
 import com.example.springbootbasiclogin.repo.RoleRepository;
 import com.example.springbootbasiclogin.repo.UserRepository;
+import com.example.springbootbasiclogin.service.audit.SecurityAuditService;
 import com.example.springbootbasiclogin.service.auth.TokenService;
 import com.example.springbootbasiclogin.service.fusionauth.FusionAuthUserService;
+import com.example.springbootbasiclogin.service.jwt.JwtService;
 import lombok.RequiredArgsConstructor;
 import org.springframework.security.core.Authentication;
 import org.springframework.security.core.context.ReactiveSecurityContextHolder;
 import org.springframework.security.core.context.SecurityContext;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.reactive.TransactionalOperator;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
@@ -34,6 +37,8 @@ public class UserServiceImpl implements UserService {
     private final RoleRepository roleRepository;
     private final FusionAuthUserService fusionAuthUserService;
     private final TokenService tokenService;
+    private final TransactionalOperator transactionalOperator;
+    private final SecurityAuditService securityAuditService;
 
     @Override
     public Flux<UserResponse> findAll() {
@@ -52,8 +57,20 @@ public class UserServiceImpl implements UserService {
         }
         int limit = Math.min(Math.max(size, 1), 100);
         long offset = (long) Math.max(page, 0) * limit;
-        return userRepository.findAllPaginated(limit, offset)
-                .collectList()
+        return hydrateUserList(userRepository.findAllPaginated(limit, offset));
+    }
+
+    /**
+     * Keyset/cursor pagination avoiding expensive OFFSET scans on large user tables.
+     */
+    @Override
+    public Flux<UserResponse> findAllAfterCursor(int afterId, int size) {
+        int limit = Math.min(Math.max(size, 1), 100);
+        return hydrateUserList(userRepository.findAllAfterCursor(Math.max(afterId, 0), limit));
+    }
+
+    private Flux<UserResponse> hydrateUserList(Flux<Users> usersFlux) {
+        return usersFlux.collectList()
                 .flatMapMany(users -> {
                     if (users.isEmpty()) {
                         return Flux.empty();
@@ -157,10 +174,20 @@ public class UserServiceImpl implements UserService {
                             ? fusionAuthUserService.deleteUser(user.getFusionAuthUserId(), true)
                             : Mono.empty();
 
+                    Mono<Void> deleteLocalTx = transactionalOperator.transactional(
+                            roleRepository.deleteByUserId(userId)
+                                    .then(userRepository.deleteById(userId))
+                    );
+
                     return deleteInCiam
                             .then(tokenService.revokeUserTokens(user))
-                            .then(roleRepository.deleteByUserId(userId))
-                            .then(userRepository.deleteById(userId))
+                            .then(deleteLocalTx)
+                            .then(securityAuditService.record(
+                                    "USER_DELETED",
+                                    JwtService.resolveSubject(user),
+                                    user.getUsername(),
+                                    "SUCCESS",
+                                    Map.of("deletedUserId", userId)))
                             .thenReturn("Deleted user id - " + userId);
                 });
     }
@@ -168,6 +195,7 @@ public class UserServiceImpl implements UserService {
     private Mono<UserResponse> hydrateUserResponse(Users user) {
         return resolveProfile(user)
                 .map(profile -> UserResponse.from(user, profile))
+                .onErrorResume(e -> Mono.just(UserResponse.from(user)))
                 .defaultIfEmpty(UserResponse.from(user));
     }
 
@@ -177,12 +205,22 @@ public class UserServiceImpl implements UserService {
                 .map(updatedProfile -> UserResponse.from(existingUser, updatedProfile));
     }
 
+    /**
+     * Updates password in FusionAuth and revokes all existing tokens so compromised sessions expire immediately.
+     */
     private Mono<String> changePasswordForUser(Users user, ChangePasswordRequest request) {
         String loginId = user.getUsername() != null && !user.getUsername().isBlank()
                 ? user.getUsername()
                 : user.getEmail();
         return fusionAuthUserService.changePassword(
                         loginId, request.getCurrentPassword(), request.getNewPassword())
+                .then(tokenService.revokeUserTokens(user))
+                .then(securityAuditService.record(
+                        "PASSWORD_CHANGED",
+                        JwtService.resolveSubject(user),
+                        user.getUsername(),
+                        "SUCCESS",
+                        Map.of("tokensRevoked", true)))
                 .thenReturn("Password updated successfully.");
     }
 
@@ -192,7 +230,7 @@ public class UserServiceImpl implements UserService {
         }
         String key = principal.getName();
         return userRepository.findByFusionAuthUserId(key)
-                .switchIfEmpty(userRepository.findByUsername(key))
+                .switchIfEmpty(Mono.defer(() -> userRepository.findByUsername(key)))
                 .switchIfEmpty(Mono.error(new CustomException(AuthResponseCode.AUTH_000404_NOT_FOUND)));
     }
 

@@ -9,50 +9,88 @@ import com.example.springbootbasiclogin.util.SanitizeUtil;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
-import lombok.RequiredArgsConstructor;
+import io.github.resilience4j.bulkhead.Bulkhead;
+import io.github.resilience4j.bulkhead.BulkheadFullException;
+import io.github.resilience4j.circuitbreaker.CallNotPermittedException;
+import io.github.resilience4j.circuitbreaker.CircuitBreaker;
+import io.github.resilience4j.reactor.bulkhead.operator.BulkheadOperator;
+import io.github.resilience4j.reactor.circuitbreaker.operator.CircuitBreakerOperator;
+import io.github.resilience4j.reactor.retry.RetryOperator;
+import io.github.resilience4j.retry.Retry;
+import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.data.redis.core.ReactiveRedisTemplate;
 import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Service;
 import org.springframework.web.reactive.function.client.ClientResponse;
 import org.springframework.web.reactive.function.client.WebClient;
-import org.springframework.web.reactive.function.client.WebClientRequestException;
+import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
-import reactor.util.retry.Retry;
 
 import java.time.Duration;
-import java.util.concurrent.TimeoutException;
 import java.util.ArrayList;
 import java.util.Collection;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
 import java.util.Map;
 import java.util.Objects;
 import java.util.Set;
+import java.util.concurrent.ConcurrentHashMap;
 
 /**
- * Reactive FusionAuth REST API client with Redis read-through profile caching.
- * Treats FusionAuth as the Source of Truth for credentials and full user profile details.
+ * Hardened reactive FusionAuth REST API client with:
+ * <ul>
+ *   <li>Resilience4j Circuit Breaker, fail-fast SemaphoreBulkhead, and jittered Retry</li>
+ *   <li>Single-flight in-flight coalescing to prevent cache stampedes</li>
+ *   <li>Short-TTL negative caching to prevent 404 cache penetration</li>
+ *   <li>Monotonic {@code lastUpdateInstant} freshness guard before overwriting Redis cache</li>
+ *   <li>Elasticsearch {@code lastUpdateInstant} range search with database fallback for reconciliation</li>
+ * </ul>
  */
 @Service
 @Slf4j
-@RequiredArgsConstructor
 public class FusionAuthUserService {
 
     static final String PROFILE_CACHE_PREFIX = "cache:fusionauth:user:";
+    private static final String NEGATIVE_CACHE_SENTINEL = "__NOT_FOUND__";
     private static final Duration PROFILE_CACHE_TTL = Duration.ofMinutes(10);
-    private static final Duration API_TIMEOUT = Duration.ofSeconds(5);
+    private static final Duration NEGATIVE_CACHE_TTL = Duration.ofSeconds(60);
 
     private final WebClient fusionAuthWebClient;
     private final ApplicationPropertiesConfig applicationProperties;
     private final ReactiveRedisTemplate<String, String> redisTemplate;
     private final ObjectMapper objectMapper;
+    private final CircuitBreaker circuitBreaker;
+    private final Bulkhead bulkhead;
+    private final Retry readRetry;
+    private final ObjectProvider<MeterRegistry> meterRegistryProvider;
 
-    /**
-     * Registers a new user and application registration in FusionAuth.
-     */
+    // Single-flight coalescing map to prevent thundering-herd cache stampedes on popular user profiles
+    private final ConcurrentHashMap<String, Mono<FusionAuthUserProfile>> inFlightProfileLoads = new ConcurrentHashMap<>();
+
+    public FusionAuthUserService(
+            WebClient fusionAuthWebClient,
+            ApplicationPropertiesConfig applicationProperties,
+            ReactiveRedisTemplate<String, String> redisTemplate,
+            ObjectMapper objectMapper,
+            CircuitBreaker fusionAuthCircuitBreaker,
+            Bulkhead fusionAuthBulkhead,
+            Retry fusionAuthReadRetry,
+            ObjectProvider<MeterRegistry> meterRegistryProvider) {
+        this.fusionAuthWebClient = fusionAuthWebClient;
+        this.applicationProperties = applicationProperties;
+        this.redisTemplate = redisTemplate;
+        this.objectMapper = objectMapper;
+        this.circuitBreaker = fusionAuthCircuitBreaker;
+        this.bulkhead = fusionAuthBulkhead;
+        this.readRetry = fusionAuthReadRetry;
+        this.meterRegistryProvider = meterRegistryProvider;
+    }
+
     public Mono<FusionAuthUserProfile> registerUser(
             String username,
             String email,
@@ -79,20 +117,16 @@ public class FusionAuthUserService {
             registrationMap.put("verified", true);
         }
 
-        return fusionAuthWebClient.post()
-                .uri("/api/user/registration")
-                .header(HttpHeaders.AUTHORIZATION, config.getApiKey())
-                .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(payload)
-                .exchangeToMono(response -> handleUserResponse(response, "registerUser"))
-                .timeout(API_TIMEOUT)
-                .onErrorMap(this::mapTransportError)
-                .flatMap(profile -> cacheProfile(profile).thenReturn(profile));
+        return applyWriteResilience(
+                fusionAuthWebClient.post()
+                        .uri("/api/user/registration")
+                        .header(HttpHeaders.AUTHORIZATION, config.getApiKey())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .bodyValue(payload)
+                        .exchangeToMono(response -> handleUserResponse(response, "registerUser"))
+        ).flatMap(profile -> cacheProfile(profile).thenReturn(profile));
     }
 
-    /**
-     * Authenticates credentials against FusionAuth's Login API.
-     */
     public Mono<FusionAuthUserProfile> authenticate(String loginId, String password) {
         ApplicationPropertiesConfig.FusionAuthProperties config = getConfig();
 
@@ -101,19 +135,19 @@ public class FusionAuthUserService {
         payload.put("password", password);
         payload.put("applicationId", config.getClientId());
 
-        return fusionAuthWebClient.post()
-                .uri("/api/login")
-                .header(HttpHeaders.AUTHORIZATION, config.getApiKey())
-                .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(payload)
-                .exchangeToMono(response -> handleLoginResponse(response, loginId))
-                .timeout(API_TIMEOUT)
-                .onErrorMap(this::mapTransportError)
-                .flatMap(profile -> cacheProfile(profile).thenReturn(profile));
+        return applyWriteResilience(
+                fusionAuthWebClient.post()
+                        .uri("/api/login")
+                        .header(HttpHeaders.AUTHORIZATION, config.getApiKey())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .bodyValue(payload)
+                        .exchangeToMono(response -> handleLoginResponse(response, loginId))
+        ).flatMap(profile -> cacheProfile(profile).thenReturn(profile));
     }
 
     /**
-     * Retrieves a user profile using Redis read-through cache, falling back to FusionAuth GET /api/user/{id}.
+     * Retrieves a user profile using Redis read-through cache with single-flight coalescing
+     * and short-TTL negative caching for 404s.
      */
     public Mono<FusionAuthUserProfile> getUserProfile(String fusionAuthUserId) {
         if (fusionAuthUserId == null || fusionAuthUserId.isBlank()) {
@@ -121,14 +155,41 @@ public class FusionAuthUserService {
         }
         String cacheKey = PROFILE_CACHE_PREFIX + fusionAuthUserId;
 
-        return readCachedProfile(cacheKey)
-                .switchIfEmpty(Mono.defer(() -> fetchUserByIdFromFusionAuth(fusionAuthUserId)
-                        .flatMap(profile -> cacheProfile(profile).thenReturn(profile))));
+        return redisTemplate.opsForValue().get(cacheKey)
+                .onErrorResume(e -> {
+                    log.warn("Failed to read FusionAuth profile cache {}: {}",
+                            SanitizeUtil.forLog(cacheKey), SanitizeUtil.forLog(e.getMessage()));
+                    return Mono.empty();
+                })
+                .flatMap(raw -> {
+                    if (NEGATIVE_CACHE_SENTINEL.equals(raw)) {
+                        recordCacheMetric("negative_hit");
+                        return Mono.<FusionAuthUserProfile>empty();
+                    }
+                    FusionAuthUserProfile parsed = deserializeProfile(raw);
+                    if (parsed != null) {
+                        recordCacheMetric("hit");
+                        return Mono.just(parsed);
+                    }
+                    return loadProfileSingleFlight(fusionAuthUserId, cacheKey);
+                })
+                .switchIfEmpty(Mono.defer(() -> loadProfileSingleFlight(fusionAuthUserId, cacheKey)));
+    }
+
+    private Mono<FusionAuthUserProfile> loadProfileSingleFlight(String fusionAuthUserId, String cacheKey) {
+        recordCacheMetric("miss");
+        return Mono.defer(() -> inFlightProfileLoads.computeIfAbsent(fusionAuthUserId, id ->
+                fetchUserByIdFromFusionAuth(id)
+                        .flatMap(profile -> cacheProfile(profile).thenReturn(profile))
+                        .switchIfEmpty(Mono.defer(() -> cacheNegativeResult(cacheKey).then(Mono.empty())))
+                        .doFinally(sig -> inFlightProfileLoads.remove(id))
+                        .cache(Duration.ofSeconds(2))
+        ));
     }
 
     /**
-     * Batch-hydrates user profiles for paginated listings: reads from Redis first, then performs a single
-     * POST /api/user/search request by IDs for any cache misses.
+     * Batch-hydrates user profiles: reads from Redis via multiGet, fetches misses in one FusionAuth search,
+     * and writes cache misses in a single multiSet + batched TTL expiry.
      */
     public Mono<Map<String, FusionAuthUserProfile>> getUserProfilesBatch(Collection<String> fusionAuthUserIds) {
         if (fusionAuthUserIds == null || fusionAuthUserIds.isEmpty()) {
@@ -158,10 +219,16 @@ public class FusionAuthUserService {
                     for (int i = 0; i < distinctIds.size(); i++) {
                         String id = distinctIds.get(i);
                         String raw = (cachedValues != null && i < cachedValues.size()) ? cachedValues.get(i) : null;
+                        if (NEGATIVE_CACHE_SENTINEL.equals(raw)) {
+                            recordCacheMetric("negative_hit");
+                            continue;
+                        }
                         FusionAuthUserProfile parsed = deserializeProfile(raw);
                         if (parsed != null) {
+                            recordCacheMetric("hit");
                             result.put(id, parsed);
                         } else {
+                            recordCacheMetric("miss");
                             missedIds.add(id);
                         }
                     }
@@ -173,34 +240,41 @@ public class FusionAuthUserService {
                     return fetchUsersByIdsFromFusionAuth(missedIds)
                             .flatMap(fetchedMap -> {
                                 result.putAll(fetchedMap);
-                                return Mono.whenDelayError(
-                                                fetchedMap.values().stream()
-                                                        .map(this::cacheProfile)
-                                                        .toList())
-                                        .onErrorResume(e -> Mono.empty())
-                                        .thenReturn(result);
+                                return cacheProfilesBatch(fetchedMap).thenReturn(result);
                             });
                 });
     }
 
     /**
-     * Looks up a user in FusionAuth by email or username (useful for lazy-linking pre-existing DB stubs).
+     * Directly queries FusionAuth (bypassing Redis cache) to verify which user IDs still exist.
+     * Used by CIAM reconciliation to detect missed hard-delete webhooks.
      */
+    public Mono<Set<String>> fetchExistingIdsDirectly(Collection<String> fusionAuthUserIds) {
+        if (fusionAuthUserIds == null || fusionAuthUserIds.isEmpty()) {
+            return Mono.just(Set.of());
+        }
+        List<String> ids = fusionAuthUserIds.stream()
+                .filter(id -> id != null && !id.isBlank())
+                .distinct()
+                .toList();
+        if (ids.isEmpty()) {
+            return Mono.just(Set.of());
+        }
+        return fetchUsersByIdsStrict(ids).map(map -> new HashSet<>(map.keySet()));
+    }
+
     public Mono<FusionAuthUserProfile> findUserByEmailOrUsername(String email, String username) {
         Mono<FusionAuthUserProfile> byEmail = (email != null && !email.isBlank())
                 ? fetchUserByQueryParam("email", email)
                 : Mono.empty();
 
         return byEmail.switchIfEmpty(Mono.defer(() ->
-                (username != null && !username.isBlank())
-                        ? fetchUserByQueryParam("username", username)
-                        : Mono.empty()))
+                        (username != null && !username.isBlank())
+                                ? fetchUserByQueryParam("username", username)
+                                : Mono.empty()))
                 .flatMap(profile -> cacheProfile(profile).thenReturn(profile));
     }
 
-    /**
-     * Updates extended profile fields directly in FusionAuth (PATCH /api/user/{id}) and refreshes cache.
-     */
     public Mono<FusionAuthUserProfile> updateUserProfile(String fusionAuthUserId, UserProfileUpdateRequest request) {
         if (fusionAuthUserId == null || fusionAuthUserId.isBlank()) {
             return Mono.error(new CustomException(AuthResponseCode.AUTH_000110_USER_NOT_REGISTERED));
@@ -232,9 +306,6 @@ public class FusionAuthUserService {
         return patchUser(fusionAuthUserId, Map.of("user", userMap));
     }
 
-    /**
-     * Marks a user's email as verified in FusionAuth.
-     */
     public Mono<Void> verifyUserEmail(String fusionAuthUserId) {
         if (fusionAuthUserId == null || fusionAuthUserId.isBlank()) {
             return Mono.empty();
@@ -242,9 +313,6 @@ public class FusionAuthUserService {
         return patchUser(fusionAuthUserId, Map.of("user", Map.of("verified", true))).then();
     }
 
-    /**
-     * Self-service password change validated by FusionAuth (verifies currentPassword against CIAM).
-     */
     public Mono<Void> changePassword(String loginId, String currentPassword, String newPassword) {
         ApplicationPropertiesConfig.FusionAuthProperties config = getConfig();
 
@@ -253,32 +321,29 @@ public class FusionAuthUserService {
         payload.put("currentPassword", currentPassword);
         payload.put("password", newPassword);
 
-        return fusionAuthWebClient.post()
-                .uri("/api/user/change-password")
-                .header(HttpHeaders.AUTHORIZATION, config.getApiKey())
-                .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(payload)
-                .exchangeToMono(response -> response.bodyToMono(String.class).defaultIfEmpty("")
-                        .flatMap(body -> {
-                            int status = response.statusCode().value();
-                            if (status >= 200 && status < 300) {
-                                return Mono.<Void>empty();
-                            }
-                            if (status == 401 || status == 404) {
-                                return Mono.error(new CustomException(AuthResponseCode.AUTH_000104_INVALID_AUTHENTICATION));
-                            }
-                            if (status == 400) {
-                                return Mono.error(mapBadRequestErrors(body, AuthResponseCode.AUTH_000104_INVALID_AUTHENTICATION));
-                            }
-                            return Mono.error(new CustomException(AuthResponseCode.AUTH_000113_IDP_COMMUNICATION_ERROR));
-                        }))
-                .timeout(API_TIMEOUT)
-                .onErrorMap(this::mapTransportError);
+        return applyWriteResilience(
+                fusionAuthWebClient.post()
+                        .uri("/api/user/change-password")
+                        .header(HttpHeaders.AUTHORIZATION, config.getApiKey())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .bodyValue(payload)
+                        .exchangeToMono(response -> response.bodyToMono(String.class).defaultIfEmpty("")
+                                .flatMap(body -> {
+                                    int status = response.statusCode().value();
+                                    if (status >= 200 && status < 300) {
+                                        return Mono.<Void>empty();
+                                    }
+                                    if (status == 401 || status == 404) {
+                                        return Mono.error(new CustomException(AuthResponseCode.AUTH_000104_INVALID_AUTHENTICATION));
+                                    }
+                                    if (status == 400) {
+                                        return Mono.error(mapBadRequestErrors(body, AuthResponseCode.AUTH_000104_INVALID_AUTHENTICATION));
+                                    }
+                                    return Mono.error(new CustomException(AuthResponseCode.AUTH_000113_IDP_COMMUNICATION_ERROR));
+                                }))
+        );
     }
 
-    /**
-     * Admin password reset in FusionAuth (used after verifying our Redis password-reset token).
-     */
     public Mono<Void> resetPassword(String fusionAuthUserId, String newPassword) {
         if (fusionAuthUserId == null || fusionAuthUserId.isBlank()) {
             return Mono.error(new CustomException(AuthResponseCode.AUTH_000110_USER_NOT_REGISTERED));
@@ -286,43 +351,37 @@ public class FusionAuthUserService {
         return patchUser(fusionAuthUserId, Map.of("user", Map.of("password", newPassword))).then();
     }
 
-    /**
-     * Deletes or deactivates a user in FusionAuth and evicts their Redis profile cache.
-     */
     public Mono<Void> deleteUser(String fusionAuthUserId, boolean hardDelete) {
         if (fusionAuthUserId == null || fusionAuthUserId.isBlank()) {
             return Mono.empty();
         }
         ApplicationPropertiesConfig.FusionAuthProperties config = getConfig();
 
-        return fusionAuthWebClient.delete()
-                .uri(uriBuilder -> uriBuilder
-                        .path("/api/user/{userId}")
-                        .queryParam("hardDelete", hardDelete)
-                        .build(fusionAuthUserId))
-                .header(HttpHeaders.AUTHORIZATION, config.getApiKey())
-                .exchangeToMono(response -> response.bodyToMono(String.class).defaultIfEmpty("")
-                        .flatMap(body -> {
-                            int status = response.statusCode().value();
-                            if ((status >= 200 && status < 300) || status == 404) {
-                                return Mono.<Void>empty();
-                            }
-                            log.error("FusionAuth deleteUser failed for id={} status={} body={}",
-                                    SanitizeUtil.forLog(fusionAuthUserId), status, SanitizeUtil.forLog(body));
-                            return Mono.error(new CustomException(AuthResponseCode.AUTH_000113_IDP_COMMUNICATION_ERROR));
-                        }))
-                .timeout(API_TIMEOUT)
-                .onErrorMap(this::mapTransportError)
-                .then(evictProfileCache(fusionAuthUserId));
+        return applyWriteResilience(
+                fusionAuthWebClient.delete()
+                        .uri(uriBuilder -> uriBuilder
+                                .path("/api/user/{userId}")
+                                .queryParam("hardDelete", hardDelete)
+                                .build(fusionAuthUserId))
+                        .header(HttpHeaders.AUTHORIZATION, config.getApiKey())
+                        .exchangeToMono(response -> response.bodyToMono(String.class).defaultIfEmpty("")
+                                .flatMap(body -> {
+                                    int status = response.statusCode().value();
+                                    if ((status >= 200 && status < 300) || status == 404) {
+                                        return Mono.<Void>empty();
+                                    }
+                                    log.error("FusionAuth deleteUser failed for id={} status={} body={}",
+                                            SanitizeUtil.forLog(fusionAuthUserId), status, SanitizeUtil.forLog(body));
+                                    return Mono.error(new CustomException(AuthResponseCode.AUTH_000113_IDP_COMMUNICATION_ERROR));
+                                }))
+        ).then(evictProfileCache(fusionAuthUserId));
     }
 
-    /**
-     * Evicts the cached FusionAuth profile from Redis (called on webhook updates/deletes).
-     */
     public Mono<Void> evictProfileCache(String fusionAuthUserId) {
         if (fusionAuthUserId == null || fusionAuthUserId.isBlank()) {
             return Mono.empty();
         }
+        inFlightProfileLoads.remove(fusionAuthUserId);
         return redisTemplate.delete(PROFILE_CACHE_PREFIX + fusionAuthUserId)
                 .onErrorResume(e -> {
                     log.warn("Failed to evict FusionAuth profile cache for {}: {}",
@@ -333,32 +392,79 @@ public class FusionAuthUserService {
     }
 
     /**
-     * Caches a profile obtained via OAuth2 userinfo / webhook or API response.
+     * Caches a FusionAuth profile with monotonic {@code lastUpdateInstant} freshness guard
+     * so slower stale reads cannot overwrite fresher cached entries.
      */
     public Mono<Void> cacheProfile(FusionAuthUserProfile profile) {
         if (profile == null || profile.getId() == null || profile.getId().isBlank()) {
             return Mono.empty();
         }
-        try {
-            String json = objectMapper.writeValueAsString(profile);
-            return redisTemplate.opsForValue()
-                    .set(PROFILE_CACHE_PREFIX + profile.getId(), json, PROFILE_CACHE_TTL)
-                    .onErrorResume(e -> {
-                        log.warn("Failed to cache FusionAuth profile for {}: {}",
+        String key = PROFILE_CACHE_PREFIX + profile.getId();
+        return redisTemplate.opsForValue().get(key)
+                .onErrorResume(e -> Mono.empty())
+                .defaultIfEmpty("")
+                .flatMap(existingRaw -> {
+                    if (!existingRaw.isBlank() && !NEGATIVE_CACHE_SENTINEL.equals(existingRaw)) {
+                        FusionAuthUserProfile existing = deserializeProfile(existingRaw);
+                        if (existing != null
+                                && existing.getLastUpdateInstant() != null
+                                && profile.getLastUpdateInstant() != null
+                                && profile.getLastUpdateInstant() < existing.getLastUpdateInstant()) {
+                            log.debug("Skipping stale cache write for user {} ({} < {})",
+                                    SanitizeUtil.forLog(profile.getId()),
+                                    profile.getLastUpdateInstant(),
+                                    existing.getLastUpdateInstant());
+                            return Mono.empty();
+                        }
+                    }
+                    try {
+                        String json = objectMapper.writeValueAsString(profile);
+                        return redisTemplate.opsForValue()
+                                .set(key, json, PROFILE_CACHE_TTL)
+                                .onErrorResume(e -> {
+                                    log.warn("Failed to cache FusionAuth profile for {}: {}",
+                                            SanitizeUtil.forLog(profile.getId()), e.getMessage());
+                                    return Mono.just(false);
+                                })
+                                .then();
+                    } catch (JsonProcessingException e) {
+                        log.warn("Failed to serialize FusionAuth profile for {}: {}",
                                 SanitizeUtil.forLog(profile.getId()), e.getMessage());
-                        return Mono.just(false);
-                    })
-                    .then();
-        } catch (JsonProcessingException e) {
-            log.warn("Failed to serialize FusionAuth profile for {}: {}",
-                    SanitizeUtil.forLog(profile.getId()), e.getMessage());
-            return Mono.empty();
-        }
+                        return Mono.empty();
+                    }
+                });
     }
 
-    /**
-     * Searches FusionAuth users by queryString (supports database and Elasticsearch search modes).
-     */
+    private Mono<Void> cacheProfilesBatch(Map<String, FusionAuthUserProfile> fetchedMap) {
+        if (fetchedMap == null || fetchedMap.isEmpty()) {
+            return Mono.empty();
+        }
+        Map<String, String> kvMap = new LinkedHashMap<>();
+        for (FusionAuthUserProfile profile : fetchedMap.values()) {
+            if (profile != null && profile.getId() != null) {
+                try {
+                    kvMap.put(PROFILE_CACHE_PREFIX + profile.getId(), objectMapper.writeValueAsString(profile));
+                } catch (JsonProcessingException ignored) {
+                }
+            }
+        }
+        if (kvMap.isEmpty()) {
+            return Mono.empty();
+        }
+        return redisTemplate.opsForValue().multiSet(kvMap)
+                .thenMany(Flux.fromIterable(kvMap.keySet())
+                        .flatMap(k -> redisTemplate.expire(k, PROFILE_CACHE_TTL).onErrorReturn(false), 16))
+                .then()
+                .onErrorResume(e -> Mono.empty());
+    }
+
+    private Mono<Void> cacheNegativeResult(String cacheKey) {
+        return redisTemplate.opsForValue()
+                .set(cacheKey, NEGATIVE_CACHE_SENTINEL, NEGATIVE_CACHE_TTL)
+                .onErrorResume(e -> Mono.just(false))
+                .then();
+    }
+
     public Mono<List<FusionAuthUserProfile>> searchUsers(String queryString, int page, int size) {
         int limit = Math.min(Math.max(size, 1), 100);
         int startRow = Math.max(page, 0) * limit;
@@ -373,10 +479,6 @@ public class FusionAuthUserService {
         return executeUserSearch(searchPayload);
     }
 
-    /**
-     * Fetches a page of FusionAuth users sorted by {@code insertInstant} descending
-     * (compatible with both FusionAuth database and Elasticsearch search engines).
-     */
     public Mono<List<FusionAuthUserProfile>> searchUsersForReconciliation(int startRow, int numberOfResults) {
         Map<String, Object> searchPayload = new LinkedHashMap<>();
         searchPayload.put("queryString", "*");
@@ -388,8 +490,43 @@ public class FusionAuthUserService {
     }
 
     /**
-     * Maps a FusionAuth user JsonNode (API response or webhook payload) into a canonical profile.
+     * Queries FusionAuth for users updated since {@code watermarkMillis} using an Elasticsearch range query
+     * sorted by {@code lastUpdateInstant ASC}. Automatically falls back to database-compatible search if
+     * FusionAuth is running in {@code SEARCH_TYPE=database} mode (returns HTTP 400 on ES JSON query).
      */
+    public Mono<List<FusionAuthUserProfile>> searchUsersUpdatedSince(long watermarkMillis, int startRow, int numberOfResults) {
+        String esRangeQuery = "{\"range\":{\"lastUpdateInstant\":{\"gte\":" + watermarkMillis + "}}}";
+        Map<String, Object> esPayload = new LinkedHashMap<>();
+        esPayload.put("query", esRangeQuery);
+        esPayload.put("startRow", Math.max(startRow, 0));
+        esPayload.put("numberOfResults", Math.min(Math.max(numberOfResults, 1), 100));
+        esPayload.put("sortFields", List.of(Map.of("name", "lastUpdateInstant", "order", "asc")));
+
+        ApplicationPropertiesConfig.FusionAuthProperties config = getConfig();
+        return applyReadResilience(
+                fusionAuthWebClient.post()
+                        .uri("/api/user/search")
+                        .header(HttpHeaders.AUTHORIZATION, config.getApiKey())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .bodyValue(Map.of("search", esPayload))
+                        .exchangeToMono(response -> response.bodyToMono(String.class).defaultIfEmpty("")
+                                .flatMap(body -> {
+                                    int status = response.statusCode().value();
+                                    if (status >= 200 && status < 300) {
+                                        return Mono.just(parseSearchUsersList(body));
+                                    }
+                                    if (status == 400) {
+                                        log.debug("FusionAuth Elasticsearch range query not supported (likely SEARCH_TYPE=database); falling back to database search");
+                                        return searchUsersForReconciliation(startRow, numberOfResults);
+                                    }
+                                    if (status >= 500) {
+                                        return Mono.error(new CustomException(AuthResponseCode.AUTH_000113_IDP_COMMUNICATION_ERROR));
+                                    }
+                                    return Mono.just(List.<FusionAuthUserProfile>of());
+                                }))
+        );
+    }
+
     public FusionAuthUserProfile toProfile(JsonNode userNode) {
         if (userNode == null || userNode.isMissingNode() || userNode.isNull()) {
             return null;
@@ -416,30 +553,60 @@ public class FusionAuthUserService {
                 .build();
     }
 
+    /**
+     * Health probe for Actuator FusionAuthHealthIndicator.
+     */
+    public Mono<Boolean> checkHealth() {
+        return fusionAuthWebClient.get()
+                .uri("/api/status")
+                .exchangeToMono(response -> response.releaseBody()
+                        .thenReturn(response.statusCode().is2xxSuccessful()))
+                .timeout(Duration.ofSeconds(3))
+                .onErrorReturn(false);
+    }
+
+    private <T> Mono<T> applyReadResilience(Mono<T> call) {
+        Duration timeout = Duration.ofMillis(applicationProperties.getAuth().getResilience().getFusionauth().getTimeoutMs());
+        return call
+                .timeout(timeout)
+                .transformDeferred(BulkheadOperator.of(bulkhead))
+                .transformDeferred(CircuitBreakerOperator.of(circuitBreaker))
+                .transformDeferred(RetryOperator.of(readRetry))
+                .onErrorMap(this::mapTransportError);
+    }
+
+    private <T> Mono<T> applyWriteResilience(Mono<T> call) {
+        Duration timeout = Duration.ofMillis(applicationProperties.getAuth().getResilience().getFusionauth().getTimeoutMs());
+        return call
+                .timeout(timeout)
+                .transformDeferred(BulkheadOperator.of(bulkhead))
+                .transformDeferred(CircuitBreakerOperator.of(circuitBreaker))
+                .onErrorMap(this::mapTransportError);
+    }
+
     private Mono<List<FusionAuthUserProfile>> executeUserSearch(Map<String, Object> searchPayload) {
         ApplicationPropertiesConfig.FusionAuthProperties config = getConfig();
         Map<String, Object> bodyPayload = Map.of("search", searchPayload);
 
-        return fusionAuthWebClient.post()
-                .uri("/api/user/search")
-                .header(HttpHeaders.AUTHORIZATION, config.getApiKey())
-                .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(bodyPayload)
-                .exchangeToMono(response -> response.bodyToMono(String.class).defaultIfEmpty("")
-                        .flatMap(body -> {
-                            int status = response.statusCode().value();
-                            if (status >= 200 && status < 300) {
-                                return Mono.just(parseSearchUsersList(body));
-                            }
-                            if (status >= 500) {
-                                return Mono.error(new CustomException(AuthResponseCode.AUTH_000113_IDP_COMMUNICATION_ERROR));
-                            }
-                            log.warn("FusionAuth user search returned status={} body={}", status, SanitizeUtil.forLog(body));
-                            return Mono.just(List.<FusionAuthUserProfile>of());
-                        }))
-                .timeout(API_TIMEOUT)
-                .retryWhen(transientRetrySpec())
-                .onErrorMap(this::mapTransportError);
+        return applyReadResilience(
+                fusionAuthWebClient.post()
+                        .uri("/api/user/search")
+                        .header(HttpHeaders.AUTHORIZATION, config.getApiKey())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .bodyValue(bodyPayload)
+                        .exchangeToMono(response -> response.bodyToMono(String.class).defaultIfEmpty("")
+                                .flatMap(body -> {
+                                    int status = response.statusCode().value();
+                                    if (status >= 200 && status < 300) {
+                                        return Mono.just(parseSearchUsersList(body));
+                                    }
+                                    if (status >= 500) {
+                                        return Mono.error(new CustomException(AuthResponseCode.AUTH_000113_IDP_COMMUNICATION_ERROR));
+                                    }
+                                    log.warn("FusionAuth user search returned status={} body={}", status, SanitizeUtil.forLog(body));
+                                    return Mono.just(List.<FusionAuthUserProfile>of());
+                                }))
+        );
     }
 
     private List<FusionAuthUserProfile> parseSearchUsersList(String body) {
@@ -464,117 +631,105 @@ public class FusionAuthUserService {
     private Mono<FusionAuthUserProfile> patchUser(String fusionAuthUserId, Map<String, Object> payload) {
         ApplicationPropertiesConfig.FusionAuthProperties config = getConfig();
 
-        return fusionAuthWebClient.patch()
-                .uri("/api/user/{userId}", fusionAuthUserId)
-                .header(HttpHeaders.AUTHORIZATION, config.getApiKey())
-                .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(payload)
-                .exchangeToMono(response -> handleUserResponse(response, "patchUser"))
-                .timeout(API_TIMEOUT)
-                .onErrorMap(this::mapTransportError)
-                .flatMap(profile -> cacheProfile(profile).thenReturn(profile));
+        return applyWriteResilience(
+                fusionAuthWebClient.patch()
+                        .uri("/api/user/{userId}", fusionAuthUserId)
+                        .header(HttpHeaders.AUTHORIZATION, config.getApiKey())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .bodyValue(payload)
+                        .exchangeToMono(response -> handleUserResponse(response, "patchUser"))
+        ).flatMap(profile -> cacheProfile(profile).thenReturn(profile));
     }
 
     private Mono<FusionAuthUserProfile> fetchUserByIdFromFusionAuth(String fusionAuthUserId) {
         ApplicationPropertiesConfig.FusionAuthProperties config = getConfig();
 
-        return fusionAuthWebClient.get()
-                .uri("/api/user/{userId}", fusionAuthUserId)
-                .header(HttpHeaders.AUTHORIZATION, config.getApiKey())
-                .exchangeToMono(response -> response.bodyToMono(String.class).defaultIfEmpty("")
-                        .flatMap(body -> {
-                            int status = response.statusCode().value();
-                            if (status >= 200 && status < 300) {
-                                return Mono.justOrEmpty(parseUserWrapper(body));
-                            }
-                            if (status == 404) {
-                                return Mono.empty();
-                            }
-                            log.error("FusionAuth getUserById failed for id={} status={} body={}",
-                                    SanitizeUtil.forLog(fusionAuthUserId), status, SanitizeUtil.forLog(body));
-                            return Mono.error(new CustomException(AuthResponseCode.AUTH_000113_IDP_COMMUNICATION_ERROR));
-                        }))
-                .timeout(API_TIMEOUT)
-                .retryWhen(transientRetrySpec())
-                .onErrorMap(this::mapTransportError);
+        return applyReadResilience(
+                fusionAuthWebClient.get()
+                        .uri("/api/user/{userId}", fusionAuthUserId)
+                        .header(HttpHeaders.AUTHORIZATION, config.getApiKey())
+                        .exchangeToMono(response -> response.bodyToMono(String.class).defaultIfEmpty("")
+                                .flatMap(body -> {
+                                    int status = response.statusCode().value();
+                                    if (status >= 200 && status < 300) {
+                                        return Mono.justOrEmpty(parseUserWrapper(body));
+                                    }
+                                    if (status == 404) {
+                                        return Mono.empty();
+                                    }
+                                    log.error("FusionAuth getUserById failed for id={} status={} body={}",
+                                            SanitizeUtil.forLog(fusionAuthUserId), status, SanitizeUtil.forLog(body));
+                                    return Mono.error(new CustomException(AuthResponseCode.AUTH_000113_IDP_COMMUNICATION_ERROR));
+                                }))
+        );
     }
 
     private Mono<FusionAuthUserProfile> fetchUserByQueryParam(String paramName, String paramValue) {
         ApplicationPropertiesConfig.FusionAuthProperties config = getConfig();
 
-        return fusionAuthWebClient.get()
-                .uri(uriBuilder -> uriBuilder
-                        .path("/api/user")
-                        .queryParam(paramName, paramValue)
-                        .build())
-                .header(HttpHeaders.AUTHORIZATION, config.getApiKey())
-                .exchangeToMono(response -> response.bodyToMono(String.class).defaultIfEmpty("")
-                        .flatMap(body -> {
-                            int status = response.statusCode().value();
-                            if (status >= 200 && status < 300) {
-                                return Mono.justOrEmpty(parseUserWrapper(body));
-                            }
-                            if (status == 404) {
-                                return Mono.empty();
-                            }
-                            if (status >= 500) {
-                                return Mono.error(new CustomException(AuthResponseCode.AUTH_000113_IDP_COMMUNICATION_ERROR));
-                            }
-                            log.warn("FusionAuth lookup by {} returned status {}", paramName, status);
-                            return Mono.empty();
-                        }))
-                .timeout(API_TIMEOUT)
-                .retryWhen(transientRetrySpec())
-                .onErrorResume(e -> {
-                    log.warn("FusionAuth lookup by {} failed: {}", paramName, e.getMessage());
-                    return Mono.empty();
-                });
+        return applyReadResilience(
+                fusionAuthWebClient.get()
+                        .uri(uriBuilder -> uriBuilder
+                                .path("/api/user")
+                                .queryParam(paramName, paramValue)
+                                .build())
+                        .header(HttpHeaders.AUTHORIZATION, config.getApiKey())
+                        .exchangeToMono(response -> response.bodyToMono(String.class).defaultIfEmpty("")
+                                .flatMap(body -> {
+                                    int status = response.statusCode().value();
+                                    if (status >= 200 && status < 300) {
+                                        return Mono.justOrEmpty(parseUserWrapper(body));
+                                    }
+                                    if (status == 404) {
+                                        return Mono.empty();
+                                    }
+                                    if (status >= 500) {
+                                        return Mono.error(new CustomException(AuthResponseCode.AUTH_000113_IDP_COMMUNICATION_ERROR));
+                                    }
+                                    log.warn("FusionAuth lookup by {} returned status {}", paramName, status);
+                                    return Mono.empty();
+                                }))
+        ).onErrorResume(e -> {
+            log.warn("FusionAuth lookup by {} failed: {}", paramName, e.getMessage());
+            return Mono.empty();
+        });
     }
 
     private Mono<Map<String, FusionAuthUserProfile>> fetchUsersByIdsFromFusionAuth(List<String> ids) {
-        ApplicationPropertiesConfig.FusionAuthProperties config = getConfig();
-        Map<String, Object> bodyPayload = Map.of("search", Map.of("ids", ids));
-
-        return fusionAuthWebClient.post()
-                .uri("/api/user/search")
-                .header(HttpHeaders.AUTHORIZATION, config.getApiKey())
-                .contentType(MediaType.APPLICATION_JSON)
-                .bodyValue(bodyPayload)
-                .exchangeToMono(response -> response.bodyToMono(String.class).defaultIfEmpty("")
-                        .flatMap(body -> {
-                            int status = response.statusCode().value();
-                            if (status >= 200 && status < 300) {
-                                Map<String, FusionAuthUserProfile> profiles = new LinkedHashMap<>();
-                                for (FusionAuthUserProfile profile : parseSearchUsersList(body)) {
-                                    profiles.put(profile.getId(), profile);
-                                }
-                                return Mono.just(profiles);
-                            }
-                            if (status >= 500) {
-                                return Mono.error(new CustomException(AuthResponseCode.AUTH_000113_IDP_COMMUNICATION_ERROR));
-                            }
-                            log.warn("FusionAuth batch user search failed with status={}", status);
-                            return Mono.just(Map.<String, FusionAuthUserProfile>of());
-                        }))
-                .timeout(API_TIMEOUT)
-                .retryWhen(transientRetrySpec())
+        return fetchUsersByIdsStrict(ids)
                 .onErrorResume(e -> {
                     log.warn("FusionAuth batch user search error: {}", e.getMessage());
                     return Mono.just(Map.of());
                 });
     }
 
-    private Retry transientRetrySpec() {
-        return Retry.backoff(2, Duration.ofMillis(200))
-                .filter(this::isTransientIdpError);
-    }
+    private Mono<Map<String, FusionAuthUserProfile>> fetchUsersByIdsStrict(List<String> ids) {
+        ApplicationPropertiesConfig.FusionAuthProperties config = getConfig();
+        Map<String, Object> bodyPayload = Map.of("search", Map.of("ids", ids));
 
-    private boolean isTransientIdpError(Throwable error) {
-        if (error instanceof WebClientRequestException || error instanceof TimeoutException) {
-            return true;
-        }
-        return error instanceof CustomException ce
-                && ce.getAuthResponseCode() == AuthResponseCode.AUTH_000113_IDP_COMMUNICATION_ERROR;
+        return applyReadResilience(
+                fusionAuthWebClient.post()
+                        .uri("/api/user/search")
+                        .header(HttpHeaders.AUTHORIZATION, config.getApiKey())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .bodyValue(bodyPayload)
+                        .exchangeToMono(response -> response.bodyToMono(String.class).defaultIfEmpty("")
+                                .flatMap(body -> {
+                                    int status = response.statusCode().value();
+                                    if (status >= 200 && status < 300) {
+                                        Map<String, FusionAuthUserProfile> profiles = new LinkedHashMap<>();
+                                        for (FusionAuthUserProfile profile : parseSearchUsersList(body)) {
+                                            profiles.put(profile.getId(), profile);
+                                        }
+                                        return Mono.just(profiles);
+                                    }
+                                    if (status >= 500) {
+                                        return Mono.error(new CustomException(AuthResponseCode.AUTH_000113_IDP_COMMUNICATION_ERROR));
+                                    }
+                                    log.warn("FusionAuth batch user search failed with status={}", status);
+                                    return Mono.just(Map.<String, FusionAuthUserProfile>of());
+                                }))
+        );
     }
 
     private Mono<FusionAuthUserProfile> handleUserResponse(ClientResponse response, String operation) {
@@ -691,18 +846,12 @@ public class FusionAuthUserService {
         if (error instanceof CustomException) {
             return error;
         }
+        if (error instanceof CallNotPermittedException || error instanceof BulkheadFullException) {
+            log.warn("FusionAuth call rejected fast by Resilience4j: {}", error.getMessage());
+            return new CustomException(AuthResponseCode.AUTH_000503_SERVICE_UNAVAILABLE, error);
+        }
         log.error("FusionAuth communication error: {}", error.getMessage());
         return new CustomException(AuthResponseCode.AUTH_000113_IDP_COMMUNICATION_ERROR, error);
-    }
-
-    private Mono<FusionAuthUserProfile> readCachedProfile(String cacheKey) {
-        return redisTemplate.opsForValue().get(cacheKey)
-                .mapNotNull(this::deserializeProfile)
-                .onErrorResume(e -> {
-                    log.warn("Failed to read FusionAuth profile cache {}: {}",
-                            SanitizeUtil.forLog(cacheKey), SanitizeUtil.forLog(e.getMessage()));
-                    return Mono.empty();
-                });
     }
 
     private FusionAuthUserProfile deserializeProfile(String json) {
@@ -741,6 +890,13 @@ public class FusionAuthUserService {
             }
         }
         return new ArrayList<>(appRoles.isEmpty() ? fallbackRoles : appRoles);
+    }
+
+    private void recordCacheMetric(String result) {
+        MeterRegistry registry = meterRegistryProvider.getIfAvailable();
+        if (registry != null) {
+            registry.counter("fusionauth_profile_cache_total", "result", result).increment();
+        }
     }
 
     private static String textOrNull(JsonNode node, String field) {

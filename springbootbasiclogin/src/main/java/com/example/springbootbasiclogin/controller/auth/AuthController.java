@@ -13,6 +13,7 @@ import com.example.springbootbasiclogin.dto.user.UserResponse;
 import com.example.springbootbasiclogin.exception.CustomException;
 import com.example.springbootbasiclogin.service.auth.AuthCookieService;
 import com.example.springbootbasiclogin.service.auth.AuthService;
+import com.example.springbootbasiclogin.service.auth.LoginRateLimiterService;
 import com.example.springbootbasiclogin.service.auth.SocialAuthService;
 import jakarta.validation.Valid;
 import org.springframework.http.HttpHeaders;
@@ -29,9 +30,11 @@ import org.springframework.web.bind.annotation.RestController;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
 
+import java.net.InetSocketAddress;
 import java.net.URI;
 import java.nio.charset.StandardCharsets;
 import java.security.Principal;
+import java.time.Duration;
 import java.util.Base64;
 import java.util.Map;
 
@@ -43,15 +46,18 @@ public class AuthController {
     private final AuthService authService;
     private final SocialAuthService socialAuthService;
     private final AuthCookieService authCookieService;
+    private final LoginRateLimiterService rateLimiterService;
 
     public AuthController(
             AuthService authService,
             SocialAuthService socialAuthService,
-            AuthCookieService authCookieService
+            AuthCookieService authCookieService,
+            LoginRateLimiterService rateLimiterService
     ) {
         this.authService = authService;
         this.socialAuthService = socialAuthService;
         this.authCookieService = authCookieService;
+        this.rateLimiterService = rateLimiterService;
     }
 
     @PostMapping("/login")
@@ -60,8 +66,9 @@ public class AuthController {
             @RequestBody(required = false) LoginRequest loginRequest,
             ServerWebExchange exchange
     ) {
+        String clientIp = extractClientIp(exchange);
         return extractCredentials(authHeader, loginRequest)
-                .flatMap(authService::loginUser)
+                .flatMap(req -> authService.loginUser(req, clientIp))
                 .doOnNext(tokens -> authCookieService.setAuthCookies(exchange, tokens.getAccessToken(), tokens.getRefreshToken()))
                 .map(BaseResponse::success);
     }
@@ -109,24 +116,50 @@ public class AuthController {
     }
 
     @PostMapping("/register")
-    public Mono<BaseResponse<UserResponse>> registerUser(@RequestBody @Valid RegisterRequest registerRequest) {
-        return authService.registerUser(registerRequest)
-                .map(user -> BaseResponse.success(UserResponse.from(user)));
+    public Mono<BaseResponse<UserResponse>> registerUser(
+            @RequestBody @Valid RegisterRequest registerRequest,
+            ServerWebExchange exchange) {
+        String clientIp = extractClientIp(exchange);
+        return rateLimiterService.isAllowed("register", clientIp, 20, Duration.ofMinutes(5))
+                .flatMap(allowed -> {
+                    if (!Boolean.TRUE.equals(allowed)) {
+                        return Mono.error(new CustomException(AuthResponseCode.AUTH_000429_TOO_MANY_REQUESTS));
+                    }
+                    return authService.registerUser(registerRequest)
+                            .map(user -> BaseResponse.success(UserResponse.from(user)));
+                });
     }
 
     @GetMapping("/verify-email")
     public Mono<BaseResponse<String>> verifyEmail(
             @RequestParam(name = "verifyOTP") int verifyOTP,
-            @RequestParam(name = "email", required = false) String email
+            @RequestParam(name = "email", required = false) String email,
+            ServerWebExchange exchange
     ) {
-        return authService.verifyEmail(verifyOTP, email)
-                .map(BaseResponse::success);
+        String clientIp = extractClientIp(exchange);
+        return rateLimiterService.isAllowed("verify-email", clientIp, 15, Duration.ofMinutes(5))
+                .flatMap(allowed -> {
+                    if (!Boolean.TRUE.equals(allowed)) {
+                        return Mono.error(new CustomException(AuthResponseCode.AUTH_000429_TOO_MANY_REQUESTS));
+                    }
+                    return authService.verifyEmail(verifyOTP, email)
+                            .map(BaseResponse::success);
+                });
     }
 
     @PostMapping("/fp")
-    public Mono<BaseResponse<String>> forgetPassword(@RequestParam String email) {
-        return authService.forgetPassword(email)
-                .map(BaseResponse::success);
+    public Mono<BaseResponse<String>> forgetPassword(
+            @RequestParam String email,
+            ServerWebExchange exchange) {
+        String clientIp = extractClientIp(exchange);
+        return rateLimiterService.isAllowed("forgot-password", clientIp, 10, Duration.ofMinutes(5))
+                .flatMap(allowed -> {
+                    if (!Boolean.TRUE.equals(allowed)) {
+                        return Mono.error(new CustomException(AuthResponseCode.AUTH_000429_TOO_MANY_REQUESTS));
+                    }
+                    return authService.forgetPassword(email)
+                            .map(BaseResponse::success);
+                });
     }
 
     @PostMapping("/reset-password")
@@ -136,10 +169,13 @@ public class AuthController {
     }
 
     @GetMapping("/social/login")
-    public Mono<ResponseEntity<Void>> socialLogin(@RequestParam(name = "provider", required = false) String provider) {
-        return socialAuthService.generateAndSaveOAuthState()
-                .map(state -> {
-                    String redirectUrl = socialAuthService.getAuthorizeUrl(provider, state);
+    public Mono<ResponseEntity<Void>> socialLogin(
+            @RequestParam(name = "provider", required = false) String provider,
+            ServerWebExchange exchange) {
+        return socialAuthService.initiateOAuthSession(true)
+                .map(init -> {
+                    authCookieService.setOAuthBindingCookie(exchange, init.bindingToken());
+                    String redirectUrl = socialAuthService.getAuthorizeUrl(provider, init);
                     return ResponseEntity.status(HttpStatus.FOUND)
                             .location(URI.create(redirectUrl))
                             .build();
@@ -147,11 +183,14 @@ public class AuthController {
     }
 
     @GetMapping("/social/url")
-    public Mono<BaseResponse<Map<String, String>>> getSocialLoginUrl(@RequestParam(name = "provider", required = false) String provider) {
-        return socialAuthService.generateAndSaveOAuthState()
-                .map(state -> Map.of(
-                        "state", state,
-                        "authorizeUrl", socialAuthService.getAuthorizeUrl(provider, state)
+    public Mono<BaseResponse<Map<String, String>>> getSocialLoginUrl(
+            @RequestParam(name = "provider", required = false) String provider) {
+        return socialAuthService.initiateOAuthSession(false)
+                .map(init -> Map.of(
+                        "state", init.state(),
+                        "codeChallenge", init.codeChallenge(),
+                        "codeChallengeMethod", "S256",
+                        "authorizeUrl", socialAuthService.getAuthorizeUrl(provider, init)
                 ))
                 .map(BaseResponse::success);
     }
@@ -162,8 +201,12 @@ public class AuthController {
             @RequestParam(name = "state", required = false) String state,
             ServerWebExchange exchange
     ) {
-        return socialAuthService.handleCallback(code, state)
-                .doOnNext(tokens -> authCookieService.setAuthCookies(exchange, tokens.getAccessToken(), tokens.getRefreshToken()))
+        String bindingCookie = authCookieService.extractOAuthBinding(exchange).orElse(null);
+        return socialAuthService.handleCallback(code, state, bindingCookie)
+                .doOnNext(tokens -> {
+                    authCookieService.clearOAuthBindingCookie(exchange);
+                    authCookieService.setAuthCookies(exchange, tokens.getAccessToken(), tokens.getRefreshToken());
+                })
                 .map(BaseResponse::success);
     }
 
@@ -172,8 +215,12 @@ public class AuthController {
             @RequestBody @Valid SocialCallbackRequest request,
             ServerWebExchange exchange
     ) {
-        return socialAuthService.handleCallback(request.getCode(), request.getState())
-                .doOnNext(tokens -> authCookieService.setAuthCookies(exchange, tokens.getAccessToken(), tokens.getRefreshToken()))
+        String bindingCookie = authCookieService.extractOAuthBinding(exchange).orElse(null);
+        return socialAuthService.handleCallback(request.getCode(), request.getState(), bindingCookie)
+                .doOnNext(tokens -> {
+                    authCookieService.clearOAuthBindingCookie(exchange);
+                    authCookieService.setAuthCookies(exchange, tokens.getAccessToken(), tokens.getRefreshToken());
+                })
                 .map(BaseResponse::success);
     }
 
@@ -186,5 +233,20 @@ public class AuthController {
         authCookieService.clearAuthCookies(exchange);
         return authService.logout(principal.getName())
                 .map(BaseResponse::success);
+    }
+
+    private static String extractClientIp(ServerWebExchange exchange) {
+        if (exchange == null) {
+            return "unknown";
+        }
+        String forwardedFor = exchange.getRequest().getHeaders().getFirst("X-Forwarded-For");
+        if (forwardedFor != null && !forwardedFor.isBlank()) {
+            return forwardedFor.split(",")[0].trim();
+        }
+        InetSocketAddress remote = exchange.getRequest().getRemoteAddress();
+        if (remote != null && remote.getAddress() != null) {
+            return remote.getAddress().getHostAddress();
+        }
+        return "unknown";
     }
 }

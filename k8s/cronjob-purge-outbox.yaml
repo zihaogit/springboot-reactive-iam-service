@@ -1,0 +1,57 @@
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: purge-outbox-events
+  namespace: default
+  labels:
+    app: springboot-iam-cron
+    job-type: maintenance
+spec:
+  # Run daily at 03:30 AM to purge published outbox records older than 7 days
+  schedule: "30 3 * * *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 2
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 120
+      template:
+        metadata:
+          labels:
+            app: springboot-iam-cron
+        spec:
+          restartPolicy: OnFailure
+          containers:
+            - name: curl-trigger
+              image: curlimages/curl:8.10.1
+              imagePullPolicy: IfNotPresent
+              env:
+                - name: INTERNAL_JOB_TOKEN
+                  valueFrom:
+                    secretKeyRef:
+                      name: springboot-iam-secrets
+                      key: INTERNAL_JOB_TOKEN
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -e
+                  echo "[$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Purging published outbox events..."
+                  RESPONSE=$(curl -s -S -f -X POST \
+                    -H "Content-Type: application/json" \
+                    -H "X-Internal-Job-Token: ${INTERNAL_JOB_TOKEN}" \
+                    http://springboot-iam-service.default.svc.cluster.local:8080/internal/jobs/purge-outbox-events)
+                  echo "[$(date -u +'%Y-%m-%dT%H:%M:%SZ')] Response: $RESPONSE"
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 16Mi
+                limits:
+                  cpu: 50m
+                  memory: 32Mi
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                runAsNonRoot: true
+                runAsUser: 1000

@@ -1,0 +1,37 @@
+# Distributed multi-machine k6 spike test on Kubernetes using Grafana k6-operator.
+# Fans out one script across 4 parallel runner pods (simulating multiple load-generator machines).
+#
+# Prerequisite (once per cluster):
+#   helm repo add grafana https://grafana.github.io/helm-charts
+#   helm install k6-operator grafana/k6-operator
+#
+# Usage:
+#   kubectl create configmap iam-k6-spike-script --from-file=spike-test.js=perf/spike-test.js --dry-run=client -o yaml | kubectl apply -f -
+#   kubectl apply -f perf/k6-distributed-k8s.yaml
+apiVersion: k6.io/v1alpha1
+kind: TestRun
+metadata:
+  name: iam-service-distributed-spike
+  namespace: default
+spec:
+  parallelism: 4
+  script:
+    configMap:
+      name: iam-k6-spike-script
+      file: spike-test.js
+  arguments: --out experimental-prometheus-rw
+  runner:
+    env:
+      - name: BASE_URL
+        value: "http://springboot-iam-service.default.svc.cluster.local:8080"
+      - name: PEAK_VUS
+        value: "800"
+      - name: K6_PROMETHEUS_RW_SERVER_URL
+        value: "http://prometheus.default.svc.cluster.local:9090/api/v1/write"
+    resources:
+      requests:
+        cpu: 500m
+        memory: 256Mi
+      limits:
+        cpu: 2000m
+        memory: 512Mi

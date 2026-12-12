@@ -1,0 +1,54 @@
+name: "CI Build, Test & Security Scan"
+
+on:
+  push:
+    branches: [ "main", "dev" ]
+  pull_request:
+    branches: [ "main", "dev" ]
+
+jobs:
+  test-and-verify:
+    name: Maven Unit, WebTestClient & Testcontainers Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 25
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '25'
+          cache: 'maven'
+
+      - name: Run full Maven test suite (including Testcontainers & WireMock)
+        working-directory: springbootbasiclogin
+        run: |
+          chmod +x mvnw
+          ./mvnw verify -B
+
+      - name: Upload Surefire test reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: surefire-reports
+          path: springbootbasiclogin/target/surefire-reports/
+
+  docker-build-and-scan:
+    name: Multi-Stage Docker Build & Trivy Scan
+    needs: test-and-verify
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build multi-stage layered Docker image
+        run: docker build -t springboot-reactive-iam-service:ci ./springbootbasiclogin
+
+      - name: Scan container image with Trivy
+        uses: aquasecurity/trivy-action@v0.36.0
+        with:
+          image-ref: 'springboot-reactive-iam-service:ci'
+          format: 'table'
+          exit-code: '0'
+          severity: 'CRITICAL,HIGH'

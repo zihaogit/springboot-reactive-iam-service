@@ -1,0 +1,81 @@
+groups:
+  - name: iam_service_slo_and_security_alerts
+    interval: 15s
+    rules:
+      - alert: IamHigh5xxErrorRate
+        expr: |
+          (
+            sum(rate(http_server_requests_seconds_count{application="iam-service",status=~"5.."}[5m]))
+            /
+            clamp_min(sum(rate(http_server_requests_seconds_count{application="iam-service"}[5m])), 0.001)
+          ) > 0.02
+        for: 5m
+        labels:
+          severity: critical
+          service: iam-service
+        annotations:
+          summary: "IAM Service 5xx error rate above 2%"
+          description: "5xx error rate has exceeded 2% over the past 5 minutes."
+
+      - alert: IamHighP99Latency
+        expr: |
+          histogram_quantile(0.99, sum(rate(http_server_requests_seconds_bucket{application="iam-service"}[5m])) by (le)) > 1.0
+        for: 5m
+        labels:
+          severity: warning
+          service: iam-service
+        annotations:
+          summary: "IAM Service p99 latency > 1s"
+          description: "HTTP server p99 latency is {{ $value | humanizeDuration }} over the last 5 minutes."
+
+      - alert: FusionAuthCircuitBreakerOpen
+        expr: resilience4j_circuitbreaker_state{name="fusionauth",state="open"} == 1
+        for: 1m
+        labels:
+          severity: critical
+          service: iam-service
+        annotations:
+          summary: "FusionAuth Circuit Breaker is OPEN"
+          description: "FusionAuth downstream calls are failing fast and Kafka bulk consumers are paused."
+
+      - alert: KafkaDeadLetterMessagesDetected
+        expr: sum(increase(kafka_dlt_messages_total[5m])) > 0
+        for: 1m
+        labels:
+          severity: critical
+          service: iam-service
+        annotations:
+          summary: "Messages routed to Kafka Dead Letter Topic"
+          description: "{{ $value }} message(s) landed in a DLT in the past 5 minutes."
+
+      - alert: RefreshTokenReuseAttackDetected
+        expr: sum(increase(auth_refresh_reuse_detected_total[5m])) > 0
+        for: 0m
+        labels:
+          severity: critical
+          category: security
+          service: iam-service
+        annotations:
+          summary: "Refresh token reuse detected (potential token theft)"
+          description: "{{ $value }} refresh token reuse event(s) triggered full session family revocation."
+
+      - alert: RedisRevocationCheckErrors
+        expr: sum(increase(auth_revocation_check_errors_total[5m])) > 0
+        for: 1m
+        labels:
+          severity: critical
+          category: security
+          service: iam-service
+        annotations:
+          summary: "Redis JWT revocation checks failing"
+          description: "Token revocation lookups against Redis are erroring (fail-closed policy active)."
+
+      - alert: OutboxPublishFailures
+        expr: sum(increase(outbox_events_total{outcome=~"failed|dead_lettered"}[5m])) > 0
+        for: 2m
+        labels:
+          severity: warning
+          service: iam-service
+        annotations:
+          summary: "Transactional Outbox relay experiencing Kafka publish failures"
+          description: "Check Kafka broker availability and outbox_events table status."

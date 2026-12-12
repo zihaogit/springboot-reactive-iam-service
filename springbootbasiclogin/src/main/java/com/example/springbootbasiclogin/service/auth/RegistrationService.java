@@ -3,26 +3,29 @@ package com.example.springbootbasiclogin.service.auth;
 import com.example.springbootbasiclogin.config.ApplicationPropertiesConfig;
 import com.example.springbootbasiclogin.constant.AuthResponseCode;
 import com.example.springbootbasiclogin.dto.auth.RegisterRequest;
+import com.example.springbootbasiclogin.dto.mail.EmailNotificationMessage;
 import com.example.springbootbasiclogin.entity.Users;
 import com.example.springbootbasiclogin.exception.CustomException;
 import com.example.springbootbasiclogin.helper.RoleSyncHelper;
 import com.example.springbootbasiclogin.helper.UserStubSyncHelper;
-import com.example.springbootbasiclogin.model.AuthEmail;
 import com.example.springbootbasiclogin.repo.UserRepository;
+import com.example.springbootbasiclogin.service.audit.SecurityAuditService;
 import com.example.springbootbasiclogin.service.fusionauth.FusionAuthUserService;
-import com.example.springbootbasiclogin.service.mail.EmailService;
+import com.example.springbootbasiclogin.service.jwt.JwtService;
+import com.example.springbootbasiclogin.service.mail.EmailNotificationDispatcher;
 import com.example.springbootbasiclogin.util.SanitizeUtil;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
-import reactor.core.scheduler.Schedulers;
 
 import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 import java.security.SecureRandom;
 import java.time.Duration;
 import java.util.List;
+import java.util.Map;
+import java.util.UUID;
 
 @Service
 @Slf4j
@@ -34,12 +37,13 @@ public class RegistrationService {
     private static final SecureRandom SECURE_RANDOM = new SecureRandom();
 
     private final UserRepository userRepository;
-    private final EmailService emailService;
+    private final EmailNotificationDispatcher emailNotificationDispatcher;
     private final ApplicationPropertiesConfig applicationProperties;
     private final OtpRedisService otpRedisService;
     private final FusionAuthUserService fusionAuthUserService;
     private final UserStubSyncHelper userStubSyncHelper;
     private final RoleSyncHelper roleSyncHelper;
+    private final SecurityAuditService securityAuditService;
 
     public Mono<Users> registerUser(RegisterRequest registerRequest) {
         Duration otpExpiry = applicationProperties.getAuth().getOtpExpiry();
@@ -47,15 +51,13 @@ public class RegistrationService {
         return userRepository.findByUsername(registerRequest.getUsername())
                 .flatMap(existingUser -> {
                     if (!existingUser.isVerified()) {
-                        // Resend verification email — generate new OTP, store in Redis, send email
                         int otp = generateOTP();
                         return otpRedisService.saveVerificationOtp(existingUser.getEmail(), otp, existingUser.getId(), otpExpiry)
-                                .then(Mono.fromRunnable(() -> sendVerificationEmail(existingUser.getEmail(), otp))
-                                        .subscribeOn(Schedulers.boundedElastic())
-                                        .thenReturn(existingUser));
+                                .then(dispatchVerificationEmail(existingUser.getEmail(), otp))
+                                .thenReturn(existingUser);
                     } else {
                         log.error("User is already registered and verified.");
-                        return Mono.error(new CustomException(AuthResponseCode.AUTH_000109_USER_IS_REGISTERED));
+                        return Mono.<Users>error(new CustomException(AuthResponseCode.AUTH_000109_USER_IS_REGISTERED));
                     }
                 })
                 .switchIfEmpty(Mono.defer(() ->
@@ -85,9 +87,14 @@ public class RegistrationService {
                                                     int otp = generateOTP();
                                                     return otpRedisService.saveVerificationOtp(
                                                                     savedUser.getEmail(), otp, savedUser.getId(), otpExpiry)
-                                                            .then(Mono.fromRunnable(() -> sendVerificationEmail(savedUser.getEmail(), otp))
-                                                                    .subscribeOn(Schedulers.boundedElastic())
-                                                                    .thenReturn(savedUser));
+                                                            .then(dispatchVerificationEmail(savedUser.getEmail(), otp))
+                                                            .then(securityAuditService.record(
+                                                                    "USER_REGISTERED",
+                                                                    JwtService.resolveSubject(savedUser),
+                                                                    savedUser.getUsername(),
+                                                                    "SUCCESS",
+                                                                    Map.of("userId", savedUser.getId())))
+                                                            .thenReturn(savedUser);
                                                 })))
                 ));
     }
@@ -105,7 +112,7 @@ public class RegistrationService {
                         .then(Mono.error(dbErr))));
     }
 
-    public void sendVerificationEmail(String email, int otp) {
+    private Mono<Void> dispatchVerificationEmail(String email, int otp) {
         String subject = "Email Verification";
         String baseUrl = applicationProperties.getApp().getBaseUrl();
         String encodedEmail = URLEncoder.encode(email, StandardCharsets.UTF_8);
@@ -114,8 +121,16 @@ public class RegistrationService {
                 + "<h3><a href=\"" + verifyURL + "\">VERIFY</a></h3>"
                 + "Thank you,<br>Your company name.";
 
-        AuthEmail authEmail = new AuthEmail(email, subject, content);
-        emailService.sendVerifyLink(authEmail, verifyURL);
+        EmailNotificationMessage message = EmailNotificationMessage.builder()
+                .notificationId(UUID.randomUUID().toString())
+                .type(EmailNotificationMessage.TYPE_VERIFY_EMAIL)
+                .recipientEmail(email)
+                .subject(subject)
+                .content(content)
+                .actionLinkOrToken(verifyURL)
+                .build();
+
+        return emailNotificationDispatcher.dispatch(message);
     }
 
     public Mono<String> verifyEmail(int verifyOTP) {
@@ -129,7 +144,13 @@ public class RegistrationService {
                                 .then(Mono.defer(() -> {
                                     user.setVerified(true);
                                     return userRepository.save(user);
-                                })))
+                                }))
+                                .then(securityAuditService.record(
+                                        "EMAIL_VERIFIED",
+                                        JwtService.resolveSubject(user),
+                                        user.getUsername(),
+                                        "SUCCESS",
+                                        Map.of("userId", user.getId()))))
                         .thenReturn("Email verified successfully."))
                 .switchIfEmpty(Mono.error(new CustomException(AuthResponseCode.AUTH_000202_INVALID_VERIFICATION_LINK)));
     }
