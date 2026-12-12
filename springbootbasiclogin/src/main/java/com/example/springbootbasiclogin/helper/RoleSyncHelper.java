@@ -2,27 +2,26 @@ package com.example.springbootbasiclogin.helper;
 
 import com.example.springbootbasiclogin.entity.Roles;
 import com.example.springbootbasiclogin.repo.RoleRepository;
+import lombok.RequiredArgsConstructor;
 import org.springframework.stereotype.Component;
+import org.springframework.transaction.reactive.TransactionalOperator;
 import reactor.core.publisher.Mono;
 
 import java.util.List;
 
 /**
- * Shared helper for synchronizing user roles from external identity providers.
- * Used by both SocialAuthService and FusionAuthWebhookController.
+ * Shared helper for synchronizing user roles from external identity providers atomically
+ * inside a reactive R2DBC transaction so users can never be left with zero roles on mid-flight error.
  */
 @Component
+@RequiredArgsConstructor
 public class RoleSyncHelper {
 
     private final RoleRepository roleRepository;
-
-    public RoleSyncHelper(RoleRepository roleRepository) {
-        this.roleRepository = roleRepository;
-    }
+    private final TransactionalOperator transactionalOperator;
 
     /**
-     * Reconciles the user's local role projection to match FusionAuth's authoritative roles.
-     * Adds missing roles and removes roles that were revoked in FusionAuth.
+     * Atomically reconciles the user's local role projection to match FusionAuth's authoritative roles.
      */
     public Mono<Void> syncRoles(int userId, List<String> targetRoles) {
         List<String> effectiveRoles = (targetRoles != null && !targetRoles.isEmpty())
@@ -32,7 +31,7 @@ public class RoleSyncHelper {
                         .toList()
                 : List.of("USER");
 
-        return roleRepository.findByUserId(userId)
+        Mono<Void> work = roleRepository.findByUserId(userId)
                 .collectList()
                 .flatMap(existingRoleEntities -> {
                     List<String> existingNames = existingRoleEntities.stream()
@@ -62,5 +61,7 @@ public class RoleSyncHelper {
 
                     return deleteMono.then(saveMono);
                 });
+
+        return transactionalOperator.transactional(work);
     }
 }

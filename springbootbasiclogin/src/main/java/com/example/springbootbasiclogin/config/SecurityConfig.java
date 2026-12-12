@@ -2,13 +2,17 @@ package com.example.springbootbasiclogin.config;
 
 import com.example.springbootbasiclogin.constant.AuthResponseCode;
 import com.example.springbootbasiclogin.dto.exception.ErrorResponse;
+import com.example.springbootbasiclogin.service.auth.AuthCookieService;
+import com.example.springbootbasiclogin.service.auth.TokenService;
+import com.example.springbootbasiclogin.service.jwt.JwtService;
 import com.fasterxml.jackson.core.JsonProcessingException;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import io.micrometer.core.instrument.MeterRegistry;
 import io.micrometer.tracing.Tracer;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.context.annotation.Bean;
 import org.springframework.context.annotation.Configuration;
 import org.springframework.http.HttpStatus;
@@ -21,12 +25,14 @@ import org.springframework.security.config.web.server.ServerHttpSecurity;
 import org.springframework.security.web.server.SecurityWebFilterChain;
 import org.springframework.security.web.server.context.NoOpServerSecurityContextRepository;
 import org.springframework.security.web.server.header.XFrameOptionsServerHttpHeadersWriter;
+import org.springframework.security.web.server.util.matcher.ServerWebExchangeMatcher;
 import org.springframework.web.cors.CorsConfiguration;
 import org.springframework.web.cors.reactive.CorsConfigurationSource;
 import org.springframework.web.cors.reactive.UrlBasedCorsConfigurationSource;
 import org.springframework.web.server.ServerWebExchange;
 import reactor.core.publisher.Mono;
 
+import java.net.InetSocketAddress;
 import java.nio.charset.StandardCharsets;
 import java.time.Duration;
 import java.util.Arrays;
@@ -35,15 +41,52 @@ import java.util.List;
 @Configuration
 @EnableWebFluxSecurity
 @EnableReactiveMethodSecurity
-@RequiredArgsConstructor
 @Slf4j
 public class SecurityConfig {
 
-    private final JwtAuthenticationWebFilter jwtAuthenticationWebFilter;
+    private final JwtService jwtService;
+    private final AuthCookieService authCookieService;
+    private final TokenService tokenService;
     private final ApplicationPropertiesConfig applicationProperties;
     private final ObjectMapper objectMapper;
     private final ObjectProvider<Tracer> tracerProvider;
     private final ObjectProvider<MeterRegistry> meterRegistryProvider;
+    private final int serverPort;
+    private final int managementPort;
+
+    @Autowired
+    public SecurityConfig(
+            JwtService jwtService,
+            AuthCookieService authCookieService,
+            TokenService tokenService,
+            ApplicationPropertiesConfig applicationProperties,
+            ObjectMapper objectMapper,
+            ObjectProvider<Tracer> tracerProvider,
+            ObjectProvider<MeterRegistry> meterRegistryProvider,
+            @Value("${server.port:8080}") int serverPort,
+            @Value("${management.server.port:8081}") int managementPort) {
+        this.jwtService = jwtService;
+        this.authCookieService = authCookieService;
+        this.tokenService = tokenService;
+        this.applicationProperties = applicationProperties;
+        this.objectMapper = objectMapper;
+        this.tracerProvider = tracerProvider;
+        this.meterRegistryProvider = meterRegistryProvider;
+        this.serverPort = serverPort;
+        this.managementPort = managementPort;
+    }
+
+    public SecurityConfig(
+            JwtService jwtService,
+            AuthCookieService authCookieService,
+            TokenService tokenService,
+            ApplicationPropertiesConfig applicationProperties,
+            ObjectMapper objectMapper,
+            ObjectProvider<Tracer> tracerProvider,
+            ObjectProvider<MeterRegistry> meterRegistryProvider) {
+        this(jwtService, authCookieService, tokenService, applicationProperties,
+                objectMapper, tracerProvider, meterRegistryProvider, 8080, 8081);
+    }
 
     @Bean
     public CorsConfigurationSource corsConfigurationSource() {
@@ -55,7 +98,7 @@ public class SecurityConfig {
         configuration.setAllowedOrigins(origins);
         configuration.setAllowedMethods(Arrays.asList("GET", "POST", "PUT", "DELETE", "OPTIONS", "HEAD", "PATCH"));
         configuration.setAllowedHeaders(
-                Arrays.asList("Authorization", "Content-Type", "Accept", "X-Requested-With", "Origin"));
+                Arrays.asList("Authorization", "Content-Type", "Accept", "X-Requested-With", "Origin", "X-Idempotency-Key"));
         configuration.setAllowCredentials(true);
         configuration.setMaxAge(3600L);
 
@@ -111,6 +154,10 @@ public class SecurityConfig {
 
     @Bean
     public SecurityWebFilterChain securityWebFilterChain(ServerHttpSecurity http) {
+        // Instantiate directly (not as a global @Component WebFilter) so it executes exactly once per request
+        JwtAuthenticationWebFilter jwtAuthenticationWebFilter = new JwtAuthenticationWebFilter(
+                jwtService, authCookieService, tokenService, applicationProperties, meterRegistryProvider);
+
         return http
                 .csrf(ServerHttpSecurity.CsrfSpec::disable)
                 .cors(cors -> cors.configurationSource(corsConfigurationSource()))
@@ -137,8 +184,8 @@ public class SecurityConfig {
                                     "/auths/register", "/auths/verify-email", "/auths/verify-email/**",
                                     "/auths/fp", "/auths/reset-password", "/auths/login", "/auths/refresh",
                                     "/auths/social/**", "/webhooks/**", "/api/users",
-                                    "/actuator/health", "/actuator/health/**", "/actuator/info",
-                                    "/actuator/prometheus");
+                                    "/.well-known/jwks.json",
+                                    "/actuator/health", "/actuator/health/**", "/actuator/info");
                     ServerHttpSecurity.AuthorizeExchangeSpec spec = publicMatchers.permitAll();
 
                     if (applicationProperties.getSpringdoc().getSwaggerUi().isEnabled()) {
@@ -149,8 +196,24 @@ public class SecurityConfig {
                                 .hasRole("ADMIN");
                     }
 
-                    spec.pathMatchers("/internal/**", "/api/users/bulk", "/api/jobs/**", "/actuator/**")
-                            .hasRole("ADMIN")
+                    ServerWebExchangeMatcher managementPortPrometheusMatcher = exchange -> {
+                        if (managementPort <= 0 || managementPort == serverPort) {
+                            return ServerWebExchangeMatcher.MatchResult.notMatch();
+                        }
+                        InetSocketAddress localAddress = exchange.getRequest().getLocalAddress();
+                        String path = exchange.getRequest().getPath().value();
+                        if (localAddress != null
+                                && localAddress.getPort() == managementPort
+                                && "/actuator/prometheus".equals(path)) {
+                            return ServerWebExchangeMatcher.MatchResult.match();
+                        }
+                        return ServerWebExchangeMatcher.MatchResult.notMatch();
+                    };
+
+                    spec = spec.matchers(managementPortPrometheusMatcher).permitAll();
+
+                    spec.pathMatchers("/internal/**").hasAnyRole("ADMIN", "INTERNAL_JOB")
+                            .pathMatchers("/api/users/bulk", "/api/jobs/**", "/actuator/**").hasRole("ADMIN")
                             .anyExchange().authenticated();
                 })
                 .addFilterAt(jwtAuthenticationWebFilter, SecurityWebFiltersOrder.AUTHENTICATION)

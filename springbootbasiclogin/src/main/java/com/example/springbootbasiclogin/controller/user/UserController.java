@@ -41,6 +41,15 @@ public class UserController {
         return userService.findAll(q, page, size);
     }
 
+    @GetMapping("/cursor")
+    @Authenticated(roles = {"ADMIN"})
+    public Flux<UserResponse> findAllAfterCursor(
+            @RequestParam(defaultValue = "0") int afterId,
+            @RequestParam(defaultValue = "50") int size
+    ) {
+        return userService.findAllAfterCursor(afterId, size);
+    }
+
     @GetMapping("/me")
     @Authenticated(roles = {"USER", "ADMIN"})
     public Mono<BaseResponse<UserResponse>> getCurrentUser(Principal principal) {

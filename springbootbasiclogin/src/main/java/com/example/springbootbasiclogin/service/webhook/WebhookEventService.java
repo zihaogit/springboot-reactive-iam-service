@@ -5,6 +5,7 @@ import com.example.springbootbasiclogin.helper.RoleSyncHelper;
 import com.example.springbootbasiclogin.helper.UserStubSyncHelper;
 import com.example.springbootbasiclogin.repo.RoleRepository;
 import com.example.springbootbasiclogin.repo.UserRepository;
+import com.example.springbootbasiclogin.service.audit.SecurityAuditService;
 import com.example.springbootbasiclogin.service.auth.TokenService;
 import com.example.springbootbasiclogin.service.fusionauth.FusionAuthUserService;
 import com.example.springbootbasiclogin.util.SanitizeUtil;
@@ -12,12 +13,18 @@ import com.fasterxml.jackson.databind.JsonNode;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.reactive.TransactionalOperator;
 import reactor.core.publisher.Mono;
 
 import java.util.ArrayList;
 import java.util.List;
+import java.util.Map;
 import java.util.Objects;
 
+/**
+ * Applies verified FusionAuth webhook events to the thin PostgreSQL projection and Redis caches,
+ * enforcing monotonic {@code lastUpdateInstant} ordering guards and atomic R2DBC delete transactions.
+ */
 @Service
 @Slf4j
 @RequiredArgsConstructor
@@ -30,11 +37,14 @@ public class WebhookEventService {
     private final FusionAuthUserService fusionAuthUserService;
     private final TokenService tokenService;
     private final ApplicationPropertiesConfig applicationProperties;
+    private final TransactionalOperator transactionalOperator;
+    private final SecurityAuditService securityAuditService;
 
-    /**
-     * Routes the webhook event to the appropriate handler based on event type.
-     */
     public Mono<Void> processEvent(String eventType, JsonNode userNode, String eventId) {
+        return processEvent(eventType, userNode, eventId, null);
+    }
+
+    public Mono<Void> processEvent(String eventType, JsonNode userNode, String eventId, Long eventInstantMillis) {
         if (userNode == null || userNode.isMissingNode()) {
             log.warn("Event {} missing 'user' node, skipping", SanitizeUtil.forLog(eventId));
             return Mono.empty();
@@ -43,6 +53,9 @@ public class WebhookEventService {
         String userId = userNode.path("id").asText(null);
         String email = userNode.path("email").asText(null);
         String username = userNode.path("username").asText(null);
+        Long effectiveInstant = userNode.hasNonNull("lastUpdateInstant")
+                ? userNode.path("lastUpdateInstant").asLong()
+                : eventInstantMillis;
 
         if (isBlank(userId) && isBlank(email)) {
             log.warn("Event {} user has neither id nor email, skipping", SanitizeUtil.forLog(eventId));
@@ -52,17 +65,17 @@ public class WebhookEventService {
         return switch (eventType) {
             case "user.create", "user.create.complete",
                  "user.registration.create", "user.registration.create.complete" ->
-                    handleUserCreateOrRegistration(userNode, userId, email, username, eventType);
+                    handleUserCreateOrRegistration(userNode, userId, email, username, eventType, effectiveInstant);
             case "user.email.verified", "user.identity.verified" ->
-                    handleUserVerified(userNode, userId, email, username, eventType);
+                    handleUserVerified(userNode, userId, email, username, eventType, effectiveInstant);
             case "user.deactivate" ->
-                    handleUserDeactivate(userId, email, username, eventType);
+                    handleUserDeactivate(userId, email, username, eventType, effectiveInstant);
             case "user.delete", "user.delete.complete" ->
                     handleUserHardDelete(userId, email, username, eventType);
             case "user.reactivate" ->
-                    handleUserReactivate(userId, email, username);
+                    handleUserReactivate(userId, email, username, effectiveInstant);
             case "user.update", "user.update.complete" ->
-                    handleUserUpdate(userNode, userId, email, username);
+                    handleUserUpdate(userNode, userId, email, username, effectiveInstant);
             default -> {
                 log.info("Ignoring unhandled webhook event type: {}", SanitizeUtil.forLog(eventType));
                 yield Mono.empty();
@@ -70,92 +83,67 @@ public class WebhookEventService {
         };
     }
 
-    /**
-     * Handles user.create and user.registration.create events by upserting the thin local DB stub
-     * and syncing roles, while invalidating any stale cached profile.
-     */
     private Mono<Void> handleUserCreateOrRegistration(
-            JsonNode userNode, String userId, String email, String username, String eventType) {
-        log.info("Processing {} for user id: {}, email: {}",
-                SanitizeUtil.forLog(eventType), SanitizeUtil.forLog(userId), SanitizeUtil.forLog(email));
+            JsonNode userNode, String userId, String email, String username, String eventType, Long eventInstant) {
         String effectiveUsername = !isBlank(username) ? username : email;
         boolean active = userNode.path("active").asBoolean(true);
         boolean verified = userNode.path("verified").asBoolean(false);
         List<String> targetRoles = extractRolesFromRegistrations(userNode);
 
-        return userStubSyncHelper.upsertStub(userId, effectiveUsername, email, active, verified, true)
+        return userStubSyncHelper.upsertStub(userId, effectiveUsername, email, active, verified, true, eventInstant)
                 .flatMap(savedUser -> userStubSyncHelper.ensureRoles(savedUser.getId(), targetRoles, roleSyncHelper)
                         .thenReturn(savedUser))
-                .flatMap(savedUser -> fusionAuthUserService.evictProfileCache(userId))
-                .doOnSuccess(v -> log.info("Thin stub synced via {} webhook for userId={}",
-                        SanitizeUtil.forLog(eventType), SanitizeUtil.forLog(userId)));
-    }
-
-    /**
-     * Handles user.email.verified / user.identity.verified events.
-     */
-    private Mono<Void> handleUserVerified(
-            JsonNode userNode, String userId, String email, String username, String eventType) {
-        log.info("Processing {} for user id: {}, email: {}",
-                SanitizeUtil.forLog(eventType), SanitizeUtil.forLog(userId), SanitizeUtil.forLog(email));
-        String effectiveUsername = !isBlank(username) ? username : email;
-        boolean active = userNode.path("active").asBoolean(true);
-
-        return userStubSyncHelper.upsertStub(userId, effectiveUsername, email, active, true, true)
                 .flatMap(savedUser -> fusionAuthUserService.evictProfileCache(userId));
     }
 
-    /**
-     * Handles user.deactivate events (reversible soft-disable): sets active=false,
-     * evicts profile cache, and revokes active JWTs by immutable FusionAuth user ID.
-     */
+    private Mono<Void> handleUserVerified(
+            JsonNode userNode, String userId, String email, String username, String eventType, Long eventInstant) {
+        String effectiveUsername = !isBlank(username) ? username : email;
+        boolean active = userNode.path("active").asBoolean(true);
+
+        return userStubSyncHelper.upsertStub(userId, effectiveUsername, email, active, true, true, eventInstant)
+                .flatMap(savedUser -> fusionAuthUserService.evictProfileCache(userId));
+    }
+
     private Mono<Void> handleUserDeactivate(
-            String userId, String email, String username, String eventType) {
-        log.info("Processing {} for user id: {}, email: {}",
-                SanitizeUtil.forLog(eventType), SanitizeUtil.forLog(userId), SanitizeUtil.forLog(email));
+            String userId, String email, String username, String eventType, Long eventInstant) {
         return userStubSyncHelper.findLocalUser(userId, email, username)
                 .flatMap(user -> {
+                    if (eventInstant != null && user.getLastCiamUpdateInstant() != null
+                            && eventInstant < user.getLastCiamUpdateInstant()) {
+                        return Mono.just(user);
+                    }
                     user.setActive(false);
+                    if (eventInstant != null) {
+                        user.setLastCiamUpdateInstant(eventInstant);
+                    }
                     return userRepository.save(user);
                 })
                 .flatMap(user -> fusionAuthUserService.evictProfileCache(userId)
                         .then(tokenService.revokeUserTokens(user))
+                        .then(securityAuditService.record(
+                                "WEBHOOK_USER_DEACTIVATED", userId, user.getUsername(), "SUCCESS", Map.of("eventType", eventType)))
                         .thenReturn(user))
-                .doOnSuccess(user -> {
-                    if (user != null) {
-                        log.info("User {} deactivated and tokens revoked via {} webhook",
-                                SanitizeUtil.forLog(user.getUsername()), SanitizeUtil.forLog(eventType));
-                    }
-                })
-                .switchIfEmpty(Mono.defer(() -> {
-                    log.info("User (id: {}, email: {}) not found in local DB for {} event, evicting cache/tokens only",
-                            SanitizeUtil.forLog(userId), SanitizeUtil.forLog(email), SanitizeUtil.forLog(eventType));
-                    return fusionAuthUserService.evictProfileCache(userId)
-                            .then(tokenService.revokeUserTokens(userId))
-                            .then(Mono.empty());
-                }))
+                .switchIfEmpty(Mono.defer(() -> fusionAuthUserService.evictProfileCache(userId)
+                        .then(tokenService.revokeUserTokens(userId))
+                        .then(Mono.empty())))
                 .then();
     }
 
-    /**
-     * Handles user.delete and user.delete.complete events (hard delete in FusionAuth):
-     * removes the local DB stub and roles to avoid lingering PII, evicts cache, and revokes tokens.
-     */
     private Mono<Void> handleUserHardDelete(
             String userId, String email, String username, String eventType) {
-        log.info("Processing {} for user id: {}, email: {}",
-                SanitizeUtil.forLog(eventType), SanitizeUtil.forLog(userId), SanitizeUtil.forLog(email));
         return userStubSyncHelper.findLocalUser(userId, email, username)
-                .flatMap(user -> fusionAuthUserService.evictProfileCache(userId)
-                        .then(tokenService.revokeUserTokens(user))
-                        .then(roleRepository.deleteByUserId(user.getId()))
-                        .then(userRepository.deleteById(user.getId()))
-                        .thenReturn(user))
-                .doOnSuccess(user -> {
-                    if (user != null) {
-                        log.info("User {} hard-deleted from local DB via {} webhook",
-                                SanitizeUtil.forLog(user.getUsername()), SanitizeUtil.forLog(eventType));
-                    }
+                .flatMap(user -> {
+                    Mono<Void> deleteTx = transactionalOperator.transactional(
+                            roleRepository.deleteByUserId(user.getId())
+                                    .then(userRepository.deleteById(user.getId()))
+                    );
+                    return fusionAuthUserService.evictProfileCache(userId)
+                            .then(tokenService.revokeUserTokens(user))
+                            .then(deleteTx)
+                            .then(securityAuditService.record(
+                                    "WEBHOOK_USER_HARD_DELETED", userId, user.getUsername(), "SUCCESS", Map.of("eventType", eventType)))
+                            .thenReturn(user);
                 })
                 .switchIfEmpty(Mono.defer(() -> fusionAuthUserService.evictProfileCache(userId)
                         .then(tokenService.revokeUserTokens(userId))
@@ -163,47 +151,40 @@ public class WebhookEventService {
                 .then();
     }
 
-    /**
-     * Handles user.reactivate events by setting active=true and evicting cached profile.
-     */
-    private Mono<Void> handleUserReactivate(String userId, String email, String username) {
-        log.info("Processing user.reactivate for user id: {}, email: {}",
-                SanitizeUtil.forLog(userId), SanitizeUtil.forLog(email));
+    private Mono<Void> handleUserReactivate(String userId, String email, String username, Long eventInstant) {
         return userStubSyncHelper.findLocalUser(userId, email, username)
                 .flatMap(user -> {
+                    if (eventInstant != null && user.getLastCiamUpdateInstant() != null
+                            && eventInstant < user.getLastCiamUpdateInstant()) {
+                        log.info("Ignoring stale out-of-order reactivate event for user {}", SanitizeUtil.forLog(userId));
+                        return Mono.just(user);
+                    }
                     user.setActive(true);
+                    if (eventInstant != null) {
+                        user.setLastCiamUpdateInstant(eventInstant);
+                    }
                     return userRepository.save(user);
                 })
                 .flatMap(user -> fusionAuthUserService.evictProfileCache(userId).thenReturn(user))
-                .doOnSuccess(user -> {
-                    if (user != null) {
-                        log.info("User {} reactivated via webhook", SanitizeUtil.forLog(user.getUsername()));
-                    }
-                })
-                .switchIfEmpty(Mono.defer(() -> {
-                    log.info("User (id: {}, email: {}) not found in local DB for reactivate event, evicting cache only",
-                            SanitizeUtil.forLog(userId), SanitizeUtil.forLog(email));
-                    return fusionAuthUserService.evictProfileCache(userId).then(Mono.empty());
-                }))
+                .switchIfEmpty(Mono.defer(() -> fusionAuthUserService.evictProfileCache(userId).then(Mono.empty())))
                 .then();
     }
 
-    /**
-     * Handles user.update events.
-     * Syncs only the minimal local DB projection (username, email, active, verified, roles)
-     * and evicts the Redis profile cache so extended profile changes are fetched fresh from FusionAuth.
-     */
-    private Mono<Void> handleUserUpdate(JsonNode userNode, String userId, String email, String username) {
-        log.info("Processing user.update for user id: {}, email: {}",
-                SanitizeUtil.forLog(userId), SanitizeUtil.forLog(email));
+    private Mono<Void> handleUserUpdate(
+            JsonNode userNode, String userId, String email, String username, Long eventInstant) {
         String effectiveUsername = !isBlank(username) ? username : email;
         boolean active = userNode.path("active").asBoolean(true);
         boolean verified = userNode.path("verified").asBoolean(false);
         boolean hasRegistrations = userNode.path("registrations").isArray();
         List<String> targetRoles = extractRolesFromRegistrations(userNode);
 
-        return userStubSyncHelper.upsertStub(userId, effectiveUsername, email, active, verified, false)
+        return userStubSyncHelper.upsertStub(userId, effectiveUsername, email, active, verified, false, eventInstant)
                 .flatMap(savedUser -> {
+                    boolean stale = eventInstant != null && savedUser.getLastCiamUpdateInstant() != null
+                            && eventInstant < savedUser.getLastCiamUpdateInstant();
+                    if (stale) {
+                        return Mono.just(savedUser);
+                    }
                     Mono<Void> roleSync = hasRegistrations
                             ? roleSyncHelper.syncRoles(savedUser.getId(), targetRoles)
                             : Mono.empty();
@@ -214,12 +195,6 @@ public class WebhookEventService {
                             .then(tokenRevocation)
                             .then(fusionAuthUserService.evictProfileCache(userId))
                             .thenReturn(savedUser);
-                })
-                .doOnSuccess(user -> {
-                    if (user != null) {
-                        log.info("User {} thin stub updated and profile cache evicted via webhook",
-                                SanitizeUtil.forLog(user.getUsername()));
-                    }
                 })
                 .then();
     }

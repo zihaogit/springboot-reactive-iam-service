@@ -3,6 +3,7 @@ package com.example.springbootbasiclogin.service.webhook;
 import com.example.springbootbasiclogin.config.ApplicationPropertiesConfig;
 import com.example.springbootbasiclogin.entity.ProcessedWebhookEvent;
 import com.example.springbootbasiclogin.repo.ProcessedWebhookEventRepository;
+import com.example.springbootbasiclogin.service.auth.LoginRateLimiterService;
 import io.jsonwebtoken.Claims;
 import io.jsonwebtoken.Jwts;
 import io.jsonwebtoken.security.Keys;
@@ -15,12 +16,17 @@ import javax.crypto.SecretKey;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
+import java.time.Duration;
 import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.Base64;
-import java.util.concurrent.ConcurrentLinkedDeque;
 
+/**
+ * Webhook security controls: constant-time shared secret verification, JWT/HMAC signature verification,
+ * replay timestamp checks, distributed Redis Lua rate limiting (non-blocking & multi-pod safe),
+ * and atomic PostgreSQL ON CONFLICT DO NOTHING idempotency claiming.
+ */
 @Service
 @Slf4j
 public class WebhookSecurityService {
@@ -30,30 +36,19 @@ public class WebhookSecurityService {
 
     private final ApplicationPropertiesConfig applicationProperties;
     private final ProcessedWebhookEventRepository processedWebhookEventRepository;
+    private final LoginRateLimiterService rateLimiterService;
     private final ZoneId zoneId;
 
-    // In-memory sliding-window rate limiter: stores timestamps of received requests
-    private final ConcurrentLinkedDeque<Instant> requestTimestamps = new ConcurrentLinkedDeque<>();
-
     public WebhookSecurityService(ApplicationPropertiesConfig applicationProperties,
-            ProcessedWebhookEventRepository processedWebhookEventRepository,
-            ZoneId zoneId) {
+                                  ProcessedWebhookEventRepository processedWebhookEventRepository,
+                                  LoginRateLimiterService rateLimiterService,
+                                  ZoneId zoneId) {
         this.applicationProperties = applicationProperties;
         this.processedWebhookEventRepository = processedWebhookEventRepository;
+        this.rateLimiterService = rateLimiterService;
         this.zoneId = zoneId;
     }
 
-    // ──────────────────────────────────────────────────────────────────────────
-    // 1. Shared Secret Verification
-    // ──────────────────────────────────────────────────────────────────────────
-
-    /**
-     * Verifies that the X-Webhook-Secret header matches the configured secret.
-     * If no secret is configured (empty string), this check is skipped.
-     *
-     * @param headerSecret the value from the X-Webhook-Secret header
-     * @return true if valid or not configured; false if mismatch
-     */
     public boolean verifySecret(String headerSecret) {
         String configuredSecret = applicationProperties.getAuth().getWebhook().getSecret();
         if (configuredSecret == null || configuredSecret.isBlank()) {
@@ -73,22 +68,6 @@ public class WebhookSecurityService {
         return match;
     }
 
-    // ──────────────────────────────────────────────────────────────────────────
-    // 2. HMAC-SHA256 Signature Verification
-    // ──────────────────────────────────────────────────────────────────────────
-
-    /**
-     * Verifies the FusionAuth signature, supporting either the native
-     * X-FusionAuth-Signature-JWT header (JWT containing request_body_sha256)
-     * or the legacy X-FusionAuth-Signature header (raw HMAC-SHA256).
-     *
-     * @param rawPayload         the raw JSON body as a string
-     * @param signatureHeader    the Base64-encoded signature from
-     *                           X-FusionAuth-Signature (optional)
-     * @param signatureJwtHeader the signed JWT from X-FusionAuth-Signature-JWT
-     *                           (optional)
-     * @return true if the signature is valid, or if no signature key is configured
-     */
     public boolean verifySignature(String rawPayload, String signatureHeader, String signatureJwtHeader) {
         String signingKey = applicationProperties.getAuth().getWebhook().getSignatureKey();
         if (signingKey == null || signingKey.isBlank()) {
@@ -96,36 +75,25 @@ public class WebhookSecurityService {
             return false;
         }
 
-        // 1. Prefer native FusionAuth JWT signature if present
         if (signatureJwtHeader != null && !signatureJwtHeader.isBlank()) {
             return verifyJwtSignature(rawPayload, signatureJwtHeader);
         }
 
-        // 2. Fall back to raw HMAC-SHA256 signature
         if (signatureHeader != null && !signatureHeader.isBlank()) {
             return verifyRawHmac(rawPayload, signatureHeader);
         }
 
-        log.warn(
-                "Signature key is configured, but neither X-FusionAuth-Signature-JWT nor X-FusionAuth-Signature header was provided");
+        log.warn("Signature key is configured, but neither X-FusionAuth-Signature-JWT nor X-FusionAuth-Signature header was provided");
         return false;
     }
 
-    /**
-     * Verifies native FusionAuth X-FusionAuth-Signature-JWT header:
-     * 1. Computes SHA-256 base64 digest of raw payload.
-     * 2. Verifies the JWT using the configured signature key.
-     * 3. Compares request_body_sha256 claim with computed digest.
-     */
     public boolean verifyJwtSignature(String rawPayload, String signatureJwt) {
         String signingKey = applicationProperties.getAuth().getWebhook().getSignatureKey();
         try {
-            // Compute base64 SHA-256 digest of raw payload
             MessageDigest md = MessageDigest.getInstance("SHA-256");
             byte[] digest = md.digest(rawPayload.getBytes(StandardCharsets.UTF_8));
             String computedBase64 = Base64.getEncoder().encodeToString(digest);
 
-            // Verify JWT
             byte[] keyBytes = signingKey.getBytes(StandardCharsets.UTF_8);
             if (keyBytes.length < MIN_SIGNING_KEY_BYTES) {
                 log.error("Webhook signing key length must be at least {} bytes", MIN_SIGNING_KEY_BYTES);
@@ -177,26 +145,12 @@ public class WebhookSecurityService {
         }
     }
 
-    // ──────────────────────────────────────────────────────────────────────────
-    // 3. Timestamp Replay Protection
-    // ──────────────────────────────────────────────────────────────────────────
-
-    /**
-     * Verifies that the event timestamp (createInstant from FusionAuth, in
-     * milliseconds since epoch)
-     * is within the acceptable window. Rejects stale events to prevent replay
-     * attacks.
-     *
-     * @param createInstantMillis the event createInstant in epoch milliseconds
-     * @return true if the event is within the allowed time window
-     */
     public boolean verifyTimestamp(long createInstantMillis) {
         long maxAgeSeconds = applicationProperties.getAuth().getWebhook().getMaxEventAgeSeconds();
         long nowMillis = Instant.now().toEpochMilli();
         long ageMillis = nowMillis - createInstantMillis;
 
         if (ageMillis < 0) {
-            // Future timestamp — could be clock skew. Allow up to 60 seconds in the future.
             if (Math.abs(ageMillis) > CLOCK_SKEW_TOLERANCE_MILLIS) {
                 log.warn("Webhook event timestamp is too far in the future: {}ms", ageMillis);
                 return false;
@@ -211,65 +165,35 @@ public class WebhookSecurityService {
         return valid;
     }
 
-    // ──────────────────────────────────────────────────────────────────────────
-    // 4. Rate Limiting (In-Memory Sliding Window)
-    // ──────────────────────────────────────────────────────────────────────────
-
     /**
-     * Checks if the incoming webhook request exceeds the configured rate limit.
-     * Uses an in-memory sliding window of request timestamps.
-     *
-     * @return true if the request is within the rate limit; false if rate-limited
+     * Distributed, non-blocking Redis Lua rate limiter (safe across multiple Kubernetes replicas).
      */
-    public synchronized boolean checkRateLimit() {
-        ApplicationPropertiesConfig.RateLimitConfig rateLimitConfig = applicationProperties.getAuth().getWebhook().getRateLimit();
-        int maxAttempts = rateLimitConfig.getMaxAttempts();
-        int windowSeconds = rateLimitConfig.getWindowSeconds();
-
-        Instant windowStart = Instant.now().minusSeconds(windowSeconds);
-
-        // Purge expired entries
-        while (!requestTimestamps.isEmpty()) {
-            Instant earliest = requestTimestamps.peekFirst();
-            if (earliest != null && earliest.isBefore(windowStart)) {
-                requestTimestamps.pollFirst();
-            } else {
-                break;
-            }
-        }
-
-        if (requestTimestamps.size() >= maxAttempts) {
-            log.warn("Webhook rate limit exceeded: {} requests in {}s window (max: {})",
-                    requestTimestamps.size(), windowSeconds, maxAttempts);
-            return false;
-        }
-
-        requestTimestamps.addLast(Instant.now());
-        return true;
+    public Mono<Boolean> checkRateLimit() {
+        ApplicationPropertiesConfig.RateLimitConfig config = applicationProperties.getAuth().getWebhook().getRateLimit();
+        int maxAttempts = config.getMaxAttempts();
+        Duration window = Duration.ofSeconds(config.getWindowSeconds());
+        return rateLimiterService.isAllowed("webhook", "fusionauth", maxAttempts, window)
+                .onErrorResume(e -> {
+                    log.warn("Redis webhook rate-limit check failed (allowing traffic to avoid dropping webhooks): {}", e.getMessage());
+                    return Mono.just(true);
+                });
     }
 
-    // ──────────────────────────────────────────────────────────────────────────
-    // 5. Idempotency Check
-    // ──────────────────────────────────────────────────────────────────────────
-
-    /**
-     * Checks if the event has already been processed by looking up the event ID
-     * in the {@code processed_webhook_events} table.
-     *
-     * @param eventId the unique event identifier from FusionAuth
-     * @return a Mono emitting true if the event was already processed (duplicate)
-     */
     public Mono<Boolean> isEventAlreadyProcessed(String eventId) {
         return processedWebhookEventRepository.existsByEventId(eventId);
     }
 
     /**
-     * Records a processed event in the database for idempotency tracking.
+     * Atomically claims an event ID via INSERT ... ON CONFLICT DO NOTHING.
      *
-     * @param eventId   the unique event identifier
-     * @param eventType the event type (e.g., "user.delete", "user.update")
-     * @return a Mono that completes when the event is persisted
+     * @return Mono emitting true if this caller claimed the event (first time), false if duplicate.
      */
+    public Mono<Boolean> claimEventAtomically(String eventId, String eventType) {
+        return processedWebhookEventRepository.insertIfAbsent(eventId, eventType, ZonedDateTime.now(zoneId))
+                .map(rows -> rows != null && rows > 0)
+                .defaultIfEmpty(false);
+    }
+
     public Mono<ProcessedWebhookEvent> recordProcessedEvent(String eventId, String eventType) {
         ProcessedWebhookEvent event = ProcessedWebhookEvent.builder()
                 .eventId(eventId)

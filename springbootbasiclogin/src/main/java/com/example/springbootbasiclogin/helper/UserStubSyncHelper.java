@@ -40,9 +40,6 @@ public class UserStubSyncHelper {
                 .switchIfEmpty(Mono.defer(() -> findUnlinkedByUsername(fusionAuthUserId, username)));
     }
 
-    /**
-     * Upserts the thin PostgreSQL user stub and optionally ensures a default role exists.
-     */
     public Mono<Users> upsertStub(
             String fusionAuthUserId,
             String username,
@@ -50,11 +47,26 @@ public class UserStubSyncHelper {
             boolean active,
             boolean verified,
             boolean preserveExistingVerified) {
+        return upsertStub(fusionAuthUserId, username, email, active, verified, preserveExistingVerified, null);
+    }
+
+    /**
+     * Upserts the thin PostgreSQL user stub with optional monotonic {@code eventUpdateInstant} ordering guard.
+     * If a newer CIAM update instant has already been applied, stale out-of-order updates are safely ignored.
+     */
+    public Mono<Users> upsertStub(
+            String fusionAuthUserId,
+            String username,
+            String email,
+            boolean active,
+            boolean verified,
+            boolean preserveExistingVerified,
+            Long eventUpdateInstant) {
         return findLocalUser(fusionAuthUserId, email, username)
                 .flatMap(existing -> updateStubIfChanged(
-                        existing, fusionAuthUserId, username, email, active, verified, preserveExistingVerified))
+                        existing, fusionAuthUserId, username, email, active, verified, preserveExistingVerified, eventUpdateInstant))
                 .switchIfEmpty(Mono.defer(() -> insertStubWithRaceRecovery(
-                        fusionAuthUserId, username, email, active, verified, preserveExistingVerified)));
+                        fusionAuthUserId, username, email, active, verified, preserveExistingVerified, eventUpdateInstant)));
     }
 
     /**
@@ -111,7 +123,16 @@ public class UserStubSyncHelper {
             String email,
             boolean active,
             boolean verified,
-            boolean preserveExistingVerified) {
+            boolean preserveExistingVerified,
+            Long eventUpdateInstant) {
+        if (eventUpdateInstant != null
+                && existing.getLastCiamUpdateInstant() != null
+                && eventUpdateInstant < existing.getLastCiamUpdateInstant()) {
+            log.info("Ignoring stale out-of-order CIAM update for userId={} (eventInstant={} < localInstant={})",
+                    existing.getId(), eventUpdateInstant, existing.getLastCiamUpdateInstant());
+            return Mono.just(existing);
+        }
+
         boolean changed = false;
 
         if (hasText(fusionAuthUserId) && !Objects.equals(fusionAuthUserId, existing.getFusionAuthUserId())) {
@@ -135,6 +156,10 @@ public class UserStubSyncHelper {
             existing.setVerified(targetVerified);
             changed = true;
         }
+        if (eventUpdateInstant != null && !Objects.equals(eventUpdateInstant, existing.getLastCiamUpdateInstant())) {
+            existing.setLastCiamUpdateInstant(eventUpdateInstant);
+            changed = true;
+        }
 
         return changed ? userRepository.save(existing) : Mono.just(existing);
     }
@@ -145,13 +170,15 @@ public class UserStubSyncHelper {
             String email,
             boolean active,
             boolean verified,
-            boolean preserveExistingVerified) {
+            boolean preserveExistingVerified,
+            Long eventUpdateInstant) {
         Users newUser = new Users();
         newUser.setFusionAuthUserId(fusionAuthUserId);
         newUser.setUsername(username);
         newUser.setEmail(email);
         newUser.setActive(active);
         newUser.setVerified(verified);
+        newUser.setLastCiamUpdateInstant(eventUpdateInstant);
 
         return userRepository.save(newUser)
                 .onErrorResume(DataIntegrityViolationException.class, ex -> {
@@ -160,7 +187,7 @@ public class UserStubSyncHelper {
                     return findLocalUser(fusionAuthUserId, email, username)
                             .switchIfEmpty(Mono.error(ex))
                             .flatMap(existing -> updateStubIfChanged(
-                                    existing, fusionAuthUserId, username, email, active, verified, preserveExistingVerified));
+                                    existing, fusionAuthUserId, username, email, active, verified, preserveExistingVerified, eventUpdateInstant));
                 });
     }
 

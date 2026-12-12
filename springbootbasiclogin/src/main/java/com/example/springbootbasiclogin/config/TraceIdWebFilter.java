@@ -14,6 +14,10 @@ import reactor.core.publisher.Mono;
 
 import java.util.UUID;
 
+/**
+ * Propagates the active OpenTelemetry/Micrometer trace ID onto the {@code X-Trace-Id} response
+ * header and exchange attribute without spawning high-cardinality raw-path custom spans.
+ */
 @Component
 @Order(Ordered.HIGHEST_PRECEDENCE + 5)
 @RequiredArgsConstructor
@@ -33,19 +37,9 @@ public class TraceIdWebFilter implements WebFilter {
 
         Tracer tracer = tracerProvider.getIfAvailable();
         Span span = tracer != null ? tracer.currentSpan() : null;
-        boolean customSpan = false;
-
-        if (span == null && tracer != null) {
-            span = tracer.nextSpan()
-                    .name(exchange.getRequest().getMethod().name() + " " + exchange.getRequest().getPath().value())
-                    .start();
-            customSpan = true;
-        }
-
-        String traceId = null;
-        if (span != null && span.context() != null) {
-            traceId = span.context().traceId();
-        }
+        String traceId = (span != null && span.context() != null)
+                ? span.context().traceId()
+                : null;
 
         if (traceId == null || traceId.isBlank()) {
             traceId = UUID.randomUUID().toString().replace("-", "");
@@ -54,20 +48,6 @@ public class TraceIdWebFilter implements WebFilter {
         exchange.getAttributes().put(TRACE_ID_ATTRIBUTE, traceId);
         exchange.getResponse().getHeaders().set(TRACE_ID_HEADER, traceId);
 
-        final Span activeSpan = span;
-        final boolean isCustom = customSpan;
-
-        Mono<Void> execution = chain.filter(exchange);
-
-        if (activeSpan != null && isCustom) {
-            return execution
-                    .doOnError(err -> {
-                        activeSpan.error(err);
-                        activeSpan.tag("error", err.getMessage() != null ? err.getMessage() : err.getClass().getSimpleName());
-                    })
-                    .doFinally(signalType -> activeSpan.end());
-        }
-
-        return execution;
+        return chain.filter(exchange);
     }
 }

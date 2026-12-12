@@ -113,6 +113,8 @@ public class ApplicationPropertiesConfig {
 
         @NotNull
         private Boolean baselineOnMigrate;
+
+        private boolean enabled = true;
     }
 
     @Data
@@ -265,6 +267,22 @@ public class ApplicationPropertiesConfig {
         @NotNull
         @Valid
         private WebhookConfig webhook = new WebhookConfig();
+
+        @NotNull
+        @Valid
+        private InternalJobConfig internalJob = new InternalJobConfig();
+
+        @NotNull
+        @Valid
+        private BulkConfig bulk = new BulkConfig();
+
+        @NotNull
+        @Valid
+        private OutboxConfig outbox = new OutboxConfig();
+
+        @NotNull
+        @Valid
+        private ResilienceConfig resilience = new ResilienceConfig();
     }
 
     @Data
@@ -291,15 +309,82 @@ public class ApplicationPropertiesConfig {
         @NotBlank
         private String secret;
 
+        private String algorithm = "RS256";
+
+        private String keyId = "iam-key-1";
+
+        @ToString.Exclude
+        private String privateKeyPem;
+
+        private String publicKeyPem;
+
+        private Map<String, String> previousPublicKeys = new java.util.LinkedHashMap<>();
+
         @NotNull
         @NotBlank
         private String issuer;
+
+        private String audience = "iam-clients";
 
         @NotNull
         private Duration accessTokenTtl;
 
         @NotNull
         private Duration refreshTokenTtl;
+
+        private boolean revocationFailClosed = true;
+    }
+
+    @Data
+    public static class InternalJobConfig {
+
+        @ToString.Exclude
+        private String token;
+    }
+
+    @Data
+    public static class BulkConfig {
+
+        @ToString.Exclude
+        private String encryptionKey;
+
+        private int chunkSize = 25;
+    }
+
+    @Data
+    public static class OutboxConfig {
+
+        private boolean enabled = true;
+
+        private long pollIntervalMs = 1000L;
+
+        private int batchSize = 50;
+
+        private int maxAttempts = 8;
+    }
+
+    @Data
+    public static class ResilienceConfig {
+
+        @NotNull
+        @Valid
+        private FusionAuthResilienceConfig fusionauth = new FusionAuthResilienceConfig();
+    }
+
+    @Data
+    public static class FusionAuthResilienceConfig {
+
+        private float failureRateThreshold = 50.0f;
+        private float slowCallRateThreshold = 50.0f;
+        private long slowCallDurationMs = 2500L;
+        private int slidingWindowSize = 20;
+        private int minimumNumberOfCalls = 10;
+        private long waitDurationInOpenStateSeconds = 20L;
+        private int permittedCallsInHalfOpenState = 5;
+        private int maxConcurrentCalls = 64;
+        private int retryMaxAttempts = 3;
+        private long retryWaitMs = 200L;
+        private long timeoutMs = 5000L;
     }
 
     @Data

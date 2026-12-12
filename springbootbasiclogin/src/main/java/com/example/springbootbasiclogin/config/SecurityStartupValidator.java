@@ -17,7 +17,7 @@ import java.util.Set;
 
 /**
  * Validates critical security settings at application startup.
- * Enforces that required cryptographic secrets are configured and meet security baselines (C-02).
+ * Enforces strong secrets, RS256 key configuration, internal CronJob token, and bulk payload encryption key in prod.
  */
 @Component
 @Slf4j
@@ -41,11 +41,30 @@ public class SecurityStartupValidator implements ApplicationRunner {
         if (jwtSecret == null || jwtSecret.isBlank()
                 || jwtSecret.trim().startsWith("<your-")
                 || jwtSecret.getBytes(StandardCharsets.UTF_8).length < MIN_KEY_BYTES) {
-            throw new CustomException(AuthResponseCode.AUTH_000105_INVALID_SECRET_KEY, "CRITICAL SECURITY VIOLATION: JWT_SECRET must be set via environment variable and be at least 32 bytes long!");
+            throw new CustomException(AuthResponseCode.AUTH_000105_INVALID_SECRET_KEY,
+                    "CRITICAL SECURITY VIOLATION: JWT_SECRET must be set via environment variable and be at least 32 bytes long!");
         }
 
         if (isProd) {
             validateProdSecret("JWT_SECRET", jwtSecret);
+
+            if ("RS256".equalsIgnoreCase(applicationProperties.getAuth().getJwt().getAlgorithm())) {
+                validateProdSecret("JWT_PRIVATE_KEY_PEM", applicationProperties.getAuth().getJwt().getPrivateKeyPem());
+            }
+
+            String internalJobToken = applicationProperties.getAuth().getInternalJob().getToken();
+            validateProdSecret("INTERNAL_JOB_TOKEN", internalJobToken);
+            if (internalJobToken.getBytes(StandardCharsets.UTF_8).length < MIN_KEY_BYTES) {
+                throw new CustomException(AuthResponseCode.AUTH_000105_INVALID_SECRET_KEY,
+                        "CRITICAL SECURITY VIOLATION: INTERNAL_JOB_TOKEN must be at least 32 bytes long in production!");
+            }
+
+            String bulkEncKey = applicationProperties.getAuth().getBulk().getEncryptionKey();
+            validateProdSecret("BULK_ENCRYPTION_KEY", bulkEncKey);
+            if (bulkEncKey.getBytes(StandardCharsets.UTF_8).length < MIN_KEY_BYTES) {
+                throw new CustomException(AuthResponseCode.AUTH_000105_INVALID_SECRET_KEY,
+                        "CRITICAL SECURITY VIOLATION: BULK_ENCRYPTION_KEY must be at least 32 bytes long in production!");
+            }
 
             String webhookSecret = applicationProperties.getAuth().getWebhook().getSecret();
             validateProdSecret("FUSIONAUTH_WEBHOOK_SECRET", webhookSecret);
@@ -53,7 +72,8 @@ public class SecurityStartupValidator implements ApplicationRunner {
             String webhookSignatureKey = applicationProperties.getAuth().getWebhook().getSignatureKey();
             validateProdSecret("FUSIONAUTH_WEBHOOK_SIGNATURE_KEY", webhookSignatureKey);
             if (webhookSignatureKey.getBytes(StandardCharsets.UTF_8).length < MIN_KEY_BYTES) {
-                throw new CustomException(AuthResponseCode.AUTH_000105_INVALID_SECRET_KEY, "CRITICAL SECURITY VIOLATION: FUSIONAUTH_WEBHOOK_SIGNATURE_KEY must be at least 32 bytes long in production!");
+                throw new CustomException(AuthResponseCode.AUTH_000105_INVALID_SECRET_KEY,
+                        "CRITICAL SECURITY VIOLATION: FUSIONAUTH_WEBHOOK_SIGNATURE_KEY must be at least 32 bytes long in production!");
             }
 
             validateProdSecret("POSTGRES_PASSWORD", applicationProperties.getSpring().getR2dbc().getPassword());
@@ -62,14 +82,16 @@ public class SecurityStartupValidator implements ApplicationRunner {
 
             String mailProvider = applicationProperties.getAuth().getMailConfig().getProvider();
             if ("log".equalsIgnoreCase(mailProvider)) {
-                throw new CustomException(AuthResponseCode.AUTH_000105_INVALID_SECRET_KEY, "CRITICAL SECURITY VIOLATION: auth.mail-config.provider cannot be 'log' in production!");
+                throw new CustomException(AuthResponseCode.AUTH_000105_INVALID_SECRET_KEY,
+                        "CRITICAL SECURITY VIOLATION: auth.mail-config.provider cannot be 'log' in production!");
             }
         }
     }
 
     private void validateProdSecret(String name, String value) {
         if (value == null || value.isBlank() || isWeakOrPlaceholder(value)) {
-            throw new CustomException(AuthResponseCode.AUTH_000105_INVALID_SECRET_KEY, "CRITICAL SECURITY VIOLATION: " + name + " must be configured with a strong non-default secret in production!");
+            throw new CustomException(AuthResponseCode.AUTH_000105_INVALID_SECRET_KEY,
+                    "CRITICAL SECURITY VIOLATION: " + name + " must be configured with a strong non-default secret in production!");
         }
     }
 

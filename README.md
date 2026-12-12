@@ -25,21 +25,23 @@ A production-ready reactive authentication and IAM microservice built with Sprin
 
 | Method | Endpoint | Description | Access |
 | :--- | :--- | :--- | :--- |
-| `POST` | `/auths/register` | Register new user account | Public |
-| `GET` | `/auths/verify-email` | Verify registration OTP code | Public |
-| `POST` | `/auths/login` | Authenticate with credentials | Public |
-| `POST` | `/auths/logout` | Revoke active access token in Redis | `USER` or `ADMIN` |
-| `POST` | `/auths/refresh` | Refresh expired JWT access token | Public |
-| `POST` | `/auths/fp` | Request forgot password OTP | Public |
-| `POST` | `/auths/reset-password` | Reset password using verified OTP | Public |
-| `GET` | `/auths/social/login` | Initiate social login provider redirect | Public |
-| `GET` | `/auths/social/url` | Return social provider authorize URL + state | Public |
-| `GET`/`POST` | `/auths/social/callback` | Handle OAuth2/OIDC social callback | Public |
-| `POST` | `/webhooks/fusionauth` | Ingest FusionAuth event webhooks (buffered to Kafka when enabled) | Signature Verified |
-| `GET` | `/users/me` | Get current authenticated user's profile (hydrated from FusionAuth) | `USER` or `ADMIN` |
+| `GET` | `/.well-known/jwks.json` | Public RS256 JSON Web Key Set (JWKS) for token verification & `kid` rotation | Public |
+| `POST` | `/auths/register` | Register new user account (async email notification via Outbox/Kafka) | Public |
+| `GET` | `/auths/verify-email` | Verify registration OTP code (atomic Redis Lua with attempt cap) | Public |
+| `POST` | `/auths/login` | Authenticate with credentials (user + IP Redis Lua rate limiting) | Public |
+| `POST` | `/auths/logout` | Revoke active access token in Redis + L1 Caffeine Pub/Sub broadcast | `USER` or `ADMIN` |
+| `POST` | `/auths/refresh` | Atomic refresh rotation with token family reuse detection | Public |
+| `POST` | `/auths/fp` | Request forgot password reset token (SHA-256 hashed in Redis, async email) | Public |
+| `POST` | `/auths/reset-password` | Reset password and revoke all existing user sessions | Public |
+| `GET` | `/auths/social/login` | Initiate social login redirect with OAuth2 PKCE (`S256`), OIDC `nonce` & state cookie | Public |
+| `GET` | `/auths/social/url` | Return social provider authorize URL + PKCE `codeChallenge` + `state` | Public |
+| `GET`/`POST` | `/auths/social/callback` | Handle OAuth2/OIDC social callback with PKCE & state binding check | Public |
+| `POST` | `/webhooks/fusionauth` | Ingest FusionAuth event webhooks (distributed Redis Lua rate limit + atomic Outbox) | Signature Verified |
+| `GET` | `/users/me` | Get current authenticated user's profile (single-flight Redis cache + DB fallback) | `USER` or `ADMIN` |
 | `PUT` | `/users/me` | Update current user's profile in FusionAuth | `USER` or `ADMIN` |
-| `PUT` | `/users/me/change-password` | Change current user's password in FusionAuth | `USER` or `ADMIN` |
+| `PUT` | `/users/me/change-password` | Change current user's password and revoke all active sessions | `USER` or `ADMIN` |
 | `GET` | `/users/all` | Search/list users (`?q=&page=&size=`) via FusionAuth SoT | `ADMIN` |
+| `GET` | `/users/cursor` | Keyset/cursor-paginated user listing (`?afterId=&size=`) | `ADMIN` |
 | `GET` | `/users?userId={id}` | Get user by ID (hydrated from FusionAuth) | `USER` or `ADMIN` |
 | `PUT` | `/users/update?userId={id}` | Update user details in FusionAuth | `USER` or `ADMIN` |
 | `PUT` | `/users/change-password?userId={id}` | Change user password in FusionAuth | `USER` or `ADMIN` |
@@ -60,7 +62,8 @@ Automated database maintenance and cleanup tasks are managed via **Kubernetes Cr
 | `purge-webhook-events` | Weekly (Sun 03:00 AM) | `processed_webhook_events` | Purges idempotency webhook records older than 30 days |
 | `cleanup-unverified-users` | Weekly (Sun 04:00 AM) | `FusionAuth + users` | Prunes abandoned unverified accounts older than 7 days in FusionAuth & PostgreSQL |
 | `cleanup-stuck-bulk-jobs` | Every 15 minutes | `bulk_jobs` | Sweeper/Reaper marking orphaned jobs stuck in `PROCESSING` (>30m) as `FAILED` |
-| `reconcile-ciam-users` | Every 15 minutes | `FusionAuth -> users` | Drift reconciliation syncing recent FusionAuth changes & revocations to PostgreSQL/Redis |
+| `reconcile-ciam-users` | Every 15 minutes | `FusionAuth -> users` | Distributed-locked drift reconciliation syncing FusionAuth updates & missed deletes via durable Postgres watermark |
+| `purge-outbox-events` | Daily at 03:30 AM | `outbox_events` | Purges published Transactional Outbox events older than 7 days |
 
 ---
 
@@ -78,7 +81,7 @@ docker compose up -d
 | :--- | :--- | :--- | :--- |
 | **Spring Boot Application** | [http://localhost:8080](http://localhost:8080) | — | Reactive WebFlux IAM Microservice |
 | **Swagger UI** | [http://localhost:8080/swagger-ui.html](http://localhost:8080/swagger-ui.html) | — | Interactive OpenAPI Documentation |
-| **Actuator Metrics** | [http://localhost:8080/actuator/prometheus](http://localhost:8080/actuator/prometheus) | — | Prometheus Metrics Scrape Endpoint |
+| **Actuator Metrics (Internal)** | [http://localhost:8081/actuator/prometheus](http://localhost:8081/actuator/prometheus) | Port `8081` (internal management port) | Prometheus Metrics Scrape & Health Probes |
 | **Grafana Dashboard** | [http://localhost:3000/d/iam-service-observability/iam-service-observability-and-errors](http://localhost:3000/d/iam-service-observability/iam-service-observability-and-errors) | `admin` / `admin` | Pre-built IAM Observability & Error Dashboard |
 | **Zipkin Trace Console** | [http://localhost:9411/zipkin/?annotationQuery=error](http://localhost:9411/zipkin/?annotationQuery=error) | — | Trace & Error Code (`error.code`, `AUTH-XXXXXX`) Flamegraphs |
 | **Prometheus Console** | [http://localhost:9090/graph?g0.expr=auth_errors_total&g0.tab=0](http://localhost:9090/graph?g0.expr=auth_errors_total&g0.tab=0) | — | Live Error Metric Counter & PromQL Engine |
@@ -157,4 +160,27 @@ The repository includes a ready-to-run Postman collection and local environment 
   -- Verify created user accounts:
   SELECT id, username, email FROM users WHERE username IN ('bulkuser1', 'bulkuser2', 'bulkuser3');
   ```
+
+---
+
+## 🧪 Automated Testing & Performance / Spike Testing
+
+### 1. Run Unit, WebTestClient, WireMock, BlockHound & Testcontainers Suite
+```powershell
+cd springbootbasiclogin
+.\mvnw.cmd verify
+```
+- Runs reactive `StepVerifier` unit tests, `WebTestClient` security/JWKS/CSRF/fail-closed contract tests, WireMock Resilience4j tests, and BlockHound non-blocking checks.
+- Automatically executes `IamStackTestcontainersIT` against real PostgreSQL 17 when Docker is running (skips cleanly when Docker Desktop is stopped).
+
+### 2. Run Zero-Install k6 Spike & Load Tests via Docker
+```powershell
+# Sudden 200-VU simultaneous spike test
+.\perf\run-k6.ps1 -Scenario spike -PeakVus 200
+
+# Spike test streaming live metrics into Prometheus + Grafana
+.\perf\run-k6.ps1 -Scenario spike -PeakVus 300 -Username "JohnDoe" -Password "<password>" -PrometheusRemoteWrite
+```
+See [perf/README.md](perf/README.md) for sustained arrival-rate tests and multi-machine distributed Kubernetes spikes via `k6-operator`.
+
 

@@ -6,6 +6,7 @@ import org.springframework.http.ResponseCookie;
 import org.springframework.stereotype.Service;
 import org.springframework.web.server.ServerWebExchange;
 
+import java.time.Duration;
 import java.util.Locale;
 import java.util.Optional;
 
@@ -14,6 +15,7 @@ public class AuthCookieService {
 
     public static final String ACCESS_TOKEN_COOKIE_NAME = "access_token";
     public static final String REFRESH_TOKEN_COOKIE_NAME = "refresh_token";
+    public static final String OAUTH_BINDING_COOKIE_NAME = "oauth_state_binding";
     private static final String ROOT_PATH = "/";
     private static final String AUTHS_PATH = "/auths";
 
@@ -47,6 +49,26 @@ public class AuthCookieService {
                 .sameSite("Strict")
                 .path(AUTHS_PATH)
                 .maxAge(refreshTtl)
+                .build();
+    }
+
+    public ResponseCookie generateOAuthBindingCookie(String bindingToken) {
+        return ResponseCookie.from(OAUTH_BINDING_COOKIE_NAME, bindingToken != null ? bindingToken : "")
+                .httpOnly(true)
+                .secure(isSecureCookie())
+                .sameSite("Lax")
+                .path(AUTHS_PATH)
+                .maxAge(Duration.ofMinutes(10))
+                .build();
+    }
+
+    public ResponseCookie generateClearOAuthBindingCookie() {
+        return ResponseCookie.from(OAUTH_BINDING_COOKIE_NAME, "")
+                .httpOnly(true)
+                .secure(isSecureCookie())
+                .sameSite("Lax")
+                .path(AUTHS_PATH)
+                .maxAge(0)
                 .build();
     }
 
@@ -91,20 +113,22 @@ public class AuthCookieService {
     }
 
     public Optional<String> extractAccessToken(ServerWebExchange exchange) {
-        if (exchange == null) {
-            return Optional.empty();
-        }
-        HttpCookie cookie = exchange.getRequest().getCookies().getFirst(ACCESS_TOKEN_COOKIE_NAME);
-        return (cookie != null && !cookie.getValue().isBlank())
-                ? Optional.of(cookie.getValue())
-                : Optional.empty();
+        return extractCookie(exchange, ACCESS_TOKEN_COOKIE_NAME);
     }
 
     public Optional<String> extractRefreshToken(ServerWebExchange exchange) {
+        return extractCookie(exchange, REFRESH_TOKEN_COOKIE_NAME);
+    }
+
+    public Optional<String> extractOAuthBinding(ServerWebExchange exchange) {
+        return extractCookie(exchange, OAUTH_BINDING_COOKIE_NAME);
+    }
+
+    private Optional<String> extractCookie(ServerWebExchange exchange, String name) {
         if (exchange == null) {
             return Optional.empty();
         }
-        HttpCookie cookie = exchange.getRequest().getCookies().getFirst(REFRESH_TOKEN_COOKIE_NAME);
+        HttpCookie cookie = exchange.getRequest().getCookies().getFirst(name);
         return (cookie != null && !cookie.getValue().isBlank())
                 ? Optional.of(cookie.getValue())
                 : Optional.empty();

@@ -18,6 +18,8 @@ public interface UserService {
 
     Flux<UserResponse> findAll(String query, int page, int size);
 
+    Flux<UserResponse> findAllAfterCursor(int afterId, int size);
+
     Mono<Users> findById(int theId);
 
     Mono<UserResponse> findByIdAuthorized(int theId, Principal principal);

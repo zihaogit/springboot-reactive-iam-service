@@ -3,21 +3,23 @@ package com.example.springbootbasiclogin.service.auth;
 import com.example.springbootbasiclogin.config.ApplicationPropertiesConfig;
 import com.example.springbootbasiclogin.constant.AuthResponseCode;
 import com.example.springbootbasiclogin.dto.auth.ResetPasswordRequest;
+import com.example.springbootbasiclogin.dto.mail.EmailNotificationMessage;
 import com.example.springbootbasiclogin.entity.Users;
 import com.example.springbootbasiclogin.exception.CustomException;
 import com.example.springbootbasiclogin.helper.RoleSyncHelper;
 import com.example.springbootbasiclogin.helper.UserStubSyncHelper;
-import com.example.springbootbasiclogin.model.AuthEmail;
 import com.example.springbootbasiclogin.repo.UserRepository;
+import com.example.springbootbasiclogin.service.audit.SecurityAuditService;
 import com.example.springbootbasiclogin.service.fusionauth.FusionAuthUserService;
-import com.example.springbootbasiclogin.service.mail.EmailService;
+import com.example.springbootbasiclogin.service.jwt.JwtService;
+import com.example.springbootbasiclogin.service.mail.EmailNotificationDispatcher;
 import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
-import reactor.core.scheduler.Schedulers;
 
 import java.time.Duration;
+import java.util.Map;
 import java.util.UUID;
 
 @Service
@@ -26,12 +28,14 @@ import java.util.UUID;
 public class PasswordService {
 
     private final UserRepository userRepository;
-    private final EmailService emailService;
+    private final EmailNotificationDispatcher emailNotificationDispatcher;
     private final ApplicationPropertiesConfig applicationProperties;
     private final OtpRedisService otpRedisService;
     private final FusionAuthUserService fusionAuthUserService;
     private final UserStubSyncHelper userStubSyncHelper;
     private final RoleSyncHelper roleSyncHelper;
+    private final TokenService tokenService;
+    private final SecurityAuditService securityAuditService;
 
     public Mono<String> forgetPassword(String email) {
         final String genericResponse = "If an account with that email exists, a password reset link has been dispatched.";
@@ -50,21 +54,45 @@ public class PasswordService {
                                         + "Bye Bye, Regards from:<br>"
                                         + "Your company name.";
 
-                                AuthEmail authEmail = new AuthEmail(user.getEmail(), subject, content);
-                                return Mono.fromRunnable(() -> emailService.sendResetPasswordLink(authEmail, resetToken))
-                                        .subscribeOn(Schedulers.boundedElastic())
+                                EmailNotificationMessage notification = EmailNotificationMessage.builder()
+                                        .notificationId(UUID.randomUUID().toString())
+                                        .type(EmailNotificationMessage.TYPE_RESET_PASSWORD)
+                                        .recipientEmail(user.getEmail())
+                                        .subject(subject)
+                                        .content(content)
+                                        .actionLinkOrToken(resetToken)
+                                        .build();
+
+                                return emailNotificationDispatcher.dispatch(notification)
+                                        .then(securityAuditService.record(
+                                                "PASSWORD_RESET_REQUESTED",
+                                                JwtService.resolveSubject(user),
+                                                user.getUsername(),
+                                                "DISPATCHED",
+                                                Map.of("userId", user.getId())))
                                         .thenReturn(genericResponse);
                             });
                 })
                 .defaultIfEmpty(genericResponse);
     }
 
+    /**
+     * Resets password in FusionAuth and IMMEDIATELY revokes all existing user JWTs and refresh tokens
+     * so stolen sessions cannot survive a password recovery.
+     */
     public Mono<String> resetPassword(ResetPasswordRequest resetPasswordRequest) {
         return otpRedisService.getAndEvictPasswordResetToken(resetPasswordRequest.getVerificationToken())
                 .flatMap(userId -> userRepository.findById(userId)
-                        .flatMap(this::resolveFusionAuthId)
-                        .flatMap(fusionAuthUserId -> fusionAuthUserService.resetPassword(
-                                fusionAuthUserId, resetPasswordRequest.getPassword()))
+                        .flatMap(user -> resolveFusionAuthId(user)
+                                .flatMap(fusionAuthUserId -> fusionAuthUserService.resetPassword(
+                                        fusionAuthUserId, resetPasswordRequest.getPassword()))
+                                .then(tokenService.revokeUserTokens(user))
+                                .then(securityAuditService.record(
+                                        "PASSWORD_RESET_COMPLETED",
+                                        JwtService.resolveSubject(user),
+                                        user.getUsername(),
+                                        "SUCCESS",
+                                        Map.of("tokensRevoked", true))))
                         .thenReturn("Password Reset successfully."))
                 .switchIfEmpty(Mono.error(new CustomException(AuthResponseCode.AUTH_000202_INVALID_VERIFICATION_LINK)));
     }
