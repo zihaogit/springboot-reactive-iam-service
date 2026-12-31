@@ -12,7 +12,7 @@ import com.example.springbootbasiclogin.repo.UserRepository;
 import com.example.springbootbasiclogin.service.audit.SecurityAuditService;
 import com.example.springbootbasiclogin.service.jwt.JwtService;
 import com.example.springbootbasiclogin.util.SanitizeUtil;
-import io.jsonwebtoken.Claims;
+import com.nimbusds.jwt.JWTClaimsSet;
 import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
@@ -122,7 +122,7 @@ public class TokenService {
                 .flatMap(claims -> handleValidatedRefreshClaims(request.getRefreshToken(), claims));
     }
 
-    private Mono<TokenResponse> handleValidatedRefreshClaims(String rawRefreshToken, Claims claims) {
+    private Mono<TokenResponse> handleValidatedRefreshClaims(String rawRefreshToken, JWTClaimsSet claims) {
         if (!jwtService.isTokenType(claims, "REFRESH")) {
             return Mono.error(new CustomException(AuthResponseCode.AUTH_000115_INVALID_REFRESH_TOKEN));
         }
@@ -164,7 +164,7 @@ public class TokenService {
                                                         .then(securityAuditService.record(
                                                                 "REFRESH_TOKEN_REUSE_DETECTED",
                                                                 subject,
-                                                                claims.get(JwtService.CLAIM_USERNAME, String.class),
+                                                                JwtService.getStringClaim(claims, JwtService.CLAIM_USERNAME),
                                                                 "REVOKED_ALL_SESSIONS",
                                                                 Map.of("familyId", effectiveFamilyId, "jti", tokenIdentifier)))
                                                         .then(Mono.error(new CustomException(AuthResponseCode.AUTH_000115_INVALID_REFRESH_TOKEN)));
@@ -272,9 +272,9 @@ public class TokenService {
         return redisTemplate.opsForValue().set(REVOKED_FAMILY_PREFIX + familyId, "1", ttl).then();
     }
 
-    public String resolveTokenIdentifier(Claims claims, String rawToken) {
-        if (claims != null && claims.getId() != null && !claims.getId().isBlank()) {
-            return claims.getId();
+    public String resolveTokenIdentifier(JWTClaimsSet claims, String rawToken) {
+        if (claims != null && claims.getJWTID() != null && !claims.getJWTID().isBlank()) {
+            return claims.getJWTID();
         }
         return hashToken(rawToken);
     }

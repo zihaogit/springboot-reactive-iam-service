@@ -4,20 +4,24 @@ import com.example.springbootbasiclogin.config.ApplicationPropertiesConfig;
 import com.example.springbootbasiclogin.constant.AuthResponseCode;
 import com.example.springbootbasiclogin.entity.Users;
 import com.example.springbootbasiclogin.exception.CustomException;
-import io.jsonwebtoken.Claims;
-import io.jsonwebtoken.JwsHeader;
-import io.jsonwebtoken.JwtException;
-import io.jsonwebtoken.JwtParser;
-import io.jsonwebtoken.Jwts;
-import io.jsonwebtoken.UnsupportedJwtException;
-import io.jsonwebtoken.security.Keys;
+import com.example.springbootbasiclogin.util.SanitizeUtil;
+import com.nimbusds.jose.Algorithm;
+import com.nimbusds.jose.JOSEException;
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.JWSSigner;
+import com.nimbusds.jose.JWSVerifier;
+import com.nimbusds.jose.crypto.MACSigner;
+import com.nimbusds.jose.crypto.MACVerifier;
+import com.nimbusds.jose.crypto.RSASSASigner;
+import com.nimbusds.jose.crypto.RSASSAVerifier;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 
-import javax.crypto.SecretKey;
 import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
-import java.security.Key;
 import java.security.KeyFactory;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
@@ -28,6 +32,7 @@ import java.security.interfaces.RSAPublicKey;
 import java.security.spec.PKCS8EncodedKeySpec;
 import java.security.spec.RSAPublicKeySpec;
 import java.security.spec.X509EncodedKeySpec;
+import java.text.ParseException;
 import java.time.Instant;
 import java.util.ArrayList;
 import java.util.Base64;
@@ -58,10 +63,11 @@ public class JwtService {
     private final ApplicationPropertiesConfig applicationProperties;
     private final String algorithm;
     private final String activeKeyId;
-    private final Key signingKey;
-    private final SecretKey hmacSecretKey;
+    private final byte[] hmacSecretBytes;
+    private final JWSSigner jwsSigner;
     private final Map<String, RSAPublicKey> rsaVerificationKeys;
-    private final JwtParser jwtParser;
+    private final String expectedIssuer;
+    private final String expectedAudience;
 
     public JwtService(ApplicationPropertiesConfig applicationProperties) {
         this.applicationProperties = applicationProperties;
@@ -79,7 +85,7 @@ public class JwtService {
                             + " bytes (256 bits) for security. Configured secret is only "
                             + secretBytes.length + " bytes.");
         }
-        this.hmacSecretKey = Keys.hmacShaKeyFor(secretBytes);
+        this.hmacSecretBytes = secretBytes.clone();
 
         String configuredAlg = jwtConfig.getAlgorithm() != null
                 ? jwtConfig.getAlgorithm().trim().toUpperCase(Locale.ROOT)
@@ -93,7 +99,7 @@ public class JwtService {
 
         if ("RS256".equals(this.algorithm)) {
             KeyPair keyPair = loadOrGenerateRsaKeyPair(jwtConfig);
-            this.signingKey = keyPair.getPrivate();
+            this.jwsSigner = new RSASSASigner(keyPair.getPrivate());
             pubKeys.put(this.activeKeyId, (RSAPublicKey) keyPair.getPublic());
 
             if (jwtConfig.getPreviousPublicKeys() != null) {
@@ -107,53 +113,53 @@ public class JwtService {
             log.info("JwtService initialized in asymmetric RS256 mode with active kid='{}' ({} JWKS public key(s))",
                     this.activeKeyId, pubKeys.size());
         } else {
-            this.signingKey = this.hmacSecretKey;
+            try {
+                this.jwsSigner = new MACSigner(this.hmacSecretBytes);
+            } catch (JOSEException e) {
+                throw new CustomException(AuthResponseCode.AUTH_000105_INVALID_SECRET_KEY, e);
+            }
             log.info("JwtService initialized in symmetric HS256 mode");
         }
 
         this.rsaVerificationKeys = Collections.unmodifiableMap(pubKeys);
-
-        String expectedIssuer = jwtConfig.getIssuer();
-        String expectedAudience = (jwtConfig.getAudience() != null && !jwtConfig.getAudience().isBlank())
+        this.expectedIssuer = jwtConfig.getIssuer();
+        this.expectedAudience = (jwtConfig.getAudience() != null && !jwtConfig.getAudience().isBlank())
                 ? jwtConfig.getAudience()
                 : "iam-clients";
-
-        this.jwtParser = Jwts.parser()
-                .keyLocator(header -> {
-                    if (header instanceof JwsHeader jwsHeader) {
-                        return resolveVerificationKey(jwsHeader);
-                    }
-                    throw new UnsupportedJwtException("Encrypted JWE tokens are not supported");
-                })
-                .requireIssuer(expectedIssuer)
-                .requireAudience(expectedAudience)
-                .build();
     }
 
-    private Key resolveVerificationKey(JwsHeader header) {
-        String headerAlg = header.getAlgorithm();
-        if (headerAlg == null || "none".equalsIgnoreCase(headerAlg)) {
-            throw new JwtException("Unsupported or missing JWT alg header");
+    private JWSVerifier resolveVerifier(JWSHeader header) throws JOSEException {
+        Algorithm headerAlg = header.getAlgorithm();
+        if (headerAlg == null || Algorithm.NONE.equals(headerAlg)) {
+            throw new CustomException(AuthResponseCode.AUTH_000108_INVALID_JWT_OR_ACCESS_TOKEN,
+                    "Unsupported or missing JWT alg header");
+        }
+        if (header.getCustomParam("zip") != null) {
+            throw new CustomException(AuthResponseCode.AUTH_000108_INVALID_JWT_OR_ACCESS_TOKEN,
+                    "Compressed JWT tokens are not supported");
         }
         // Prevent algorithm confusion: RS* tokens MUST verify with RSA public keys only
-        if (headerAlg.startsWith("RS")) {
-            if (rsaVerificationKeys.isEmpty()) {
-                throw new JwtException("No RSA verification keys configured");
+        if (headerAlg instanceof JWSAlgorithm jwsAlg && JWSAlgorithm.Family.RSA.contains(jwsAlg)) {
+            if (!"RS256".equals(this.algorithm) || rsaVerificationKeys.isEmpty()) {
+                throw new CustomException(AuthResponseCode.AUTH_000108_INVALID_JWT_OR_ACCESS_TOKEN,
+                        "No RSA verification keys configured");
             }
-            String kid = header.getKeyId();
+            String kid = header.getKeyID();
             if (kid != null && rsaVerificationKeys.containsKey(kid)) {
-                return rsaVerificationKeys.get(kid);
+                return new RSASSAVerifier(rsaVerificationKeys.get(kid));
             }
             if (kid == null && rsaVerificationKeys.containsKey(activeKeyId)) {
-                return rsaVerificationKeys.get(activeKeyId);
+                return new RSASSAVerifier(rsaVerificationKeys.get(activeKeyId));
             }
-            throw new JwtException("Unknown JWT key id (kid): " + kid);
+            throw new CustomException(AuthResponseCode.AUTH_000108_INVALID_JWT_OR_ACCESS_TOKEN,
+                    "Unknown JWT key id (kid): " + kid);
         }
         // HS* tokens MUST verify with HMAC key only, and only if HS256 is explicitly allowed
-        if ("HS256".equalsIgnoreCase(headerAlg) && "HS256".equals(this.algorithm)) {
-            return hmacSecretKey;
+        if (JWSAlgorithm.HS256.equals(headerAlg) && "HS256".equals(this.algorithm)) {
+            return new MACVerifier(this.hmacSecretBytes);
         }
-        throw new JwtException("Disallowed JWT signing algorithm: " + headerAlg);
+        throw new CustomException(AuthResponseCode.AUTH_000108_INVALID_JWT_OR_ACCESS_TOKEN,
+                "Disallowed JWT signing algorithm: " + headerAlg.getName());
     }
 
     public String generateAccessToken(Users user, List<String> roles) {
@@ -163,34 +169,30 @@ public class JwtService {
         String subject = resolveSubject(user);
         String jti = UUID.randomUUID().toString();
 
-        var builder = Jwts.builder()
-                .id(jti)
+        JWSHeader header = buildSigningHeader();
+        JWTClaimsSet.Builder claimsBuilder = new JWTClaimsSet.Builder()
+                .jwtID(jti)
                 .subject(subject)
                 .claim(CLAIM_TOKEN_TYPE, "ACCESS")
                 .claim(CLAIM_ISSUED_AT_MS, now.getTime())
                 .claim(CLAIM_UID, user.getId())
-                .claim("roles", roles);
+                .claim("roles", roles)
+                .issuer(applicationProperties.getAuth().getJwt().getIssuer())
+                .audience(resolveAudience())
+                .issueTime(now)
+                .expirationTime(expiry);
 
-        if ("RS256".equals(this.algorithm)) {
-            builder.header().keyId(this.activeKeyId).and();
-        }
         if (user.getUsername() != null) {
-            builder.claim(CLAIM_USERNAME, user.getUsername());
+            claimsBuilder.claim(CLAIM_USERNAME, user.getUsername());
         }
         if (user.getEmail() != null) {
-            builder.claim("email", user.getEmail());
+            claimsBuilder.claim("email", user.getEmail());
         }
         if (user.getFusionAuthUserId() != null && !user.getFusionAuthUserId().isBlank()) {
-            builder.claim(CLAIM_FUSIONAUTH_ID, user.getFusionAuthUserId());
+            claimsBuilder.claim(CLAIM_FUSIONAUTH_ID, user.getFusionAuthUserId());
         }
 
-        return builder
-                .issuer(applicationProperties.getAuth().getJwt().getIssuer())
-                .audience().add(resolveAudience()).and()
-                .issuedAt(now)
-                .expiration(expiry)
-                .signWith(signingKey)
-                .compact();
+        return signJwt(header, claimsBuilder.build());
     }
 
     public String generateRefreshToken(Users user) {
@@ -205,27 +207,40 @@ public class JwtService {
         String jti = UUID.randomUUID().toString();
         String effectiveFamilyId = (familyId != null && !familyId.isBlank()) ? familyId : UUID.randomUUID().toString();
 
-        var builder = Jwts.builder()
-                .id(jti)
+        JWSHeader header = buildSigningHeader();
+        JWTClaimsSet.Builder claimsBuilder = new JWTClaimsSet.Builder()
+                .jwtID(jti)
                 .subject(subject)
                 .claim(CLAIM_TOKEN_TYPE, "REFRESH")
                 .claim(CLAIM_ISSUED_AT_MS, now.getTime())
-                .claim(CLAIM_FAMILY_ID, effectiveFamilyId);
-
-        if ("RS256".equals(this.algorithm)) {
-            builder.header().keyId(this.activeKeyId).and();
-        }
-        if (user.getUsername() != null) {
-            builder.claim(CLAIM_USERNAME, user.getUsername());
-        }
-
-        return builder
+                .claim(CLAIM_FAMILY_ID, effectiveFamilyId)
                 .issuer(applicationProperties.getAuth().getJwt().getIssuer())
-                .audience().add(resolveAudience()).and()
-                .issuedAt(now)
-                .expiration(expiry)
-                .signWith(signingKey)
-                .compact();
+                .audience(resolveAudience())
+                .issueTime(now)
+                .expirationTime(expiry);
+
+        if (user.getUsername() != null) {
+            claimsBuilder.claim(CLAIM_USERNAME, user.getUsername());
+        }
+
+        return signJwt(header, claimsBuilder.build());
+    }
+
+    private JWSHeader buildSigningHeader() {
+        if ("RS256".equals(this.algorithm)) {
+            return new JWSHeader.Builder(JWSAlgorithm.RS256).keyID(this.activeKeyId).build();
+        }
+        return new JWSHeader.Builder(JWSAlgorithm.HS256).build();
+    }
+
+    private String signJwt(JWSHeader header, JWTClaimsSet claimsSet) {
+        SignedJWT signedJwt = new SignedJWT(header, claimsSet);
+        try {
+            signedJwt.sign(this.jwsSigner);
+            return signedJwt.serialize();
+        } catch (JOSEException e) {
+            throw new IllegalStateException("Failed to sign JWT", e);
+        }
     }
 
     /**
@@ -255,16 +270,24 @@ public class JwtService {
         return activeKeyId;
     }
 
-    public static Instant extractIssuedAt(Claims claims) {
-        Number iatMs = claims.get(CLAIM_ISSUED_AT_MS, Number.class);
-        if (iatMs != null) {
-            return Instant.ofEpochMilli(iatMs.longValue());
+    public static Instant extractIssuedAt(JWTClaimsSet claims) {
+        Object iatMs = claims.getClaim(CLAIM_ISSUED_AT_MS);
+        if (iatMs instanceof Number number) {
+            return Instant.ofEpochMilli(number.longValue());
         }
-        return claims.getIssuedAt() != null ? claims.getIssuedAt().toInstant() : null;
+        return claims.getIssueTime() != null ? claims.getIssueTime().toInstant() : null;
     }
 
-    public static String extractFamilyId(Claims claims) {
-        return claims.get(CLAIM_FAMILY_ID, String.class);
+    public static String extractFamilyId(JWTClaimsSet claims) {
+        return getStringClaim(claims, CLAIM_FAMILY_ID);
+    }
+
+    public static String getStringClaim(JWTClaimsSet claims, String claimName) {
+        if (claims == null || claimName == null) {
+            return null;
+        }
+        Object val = claims.getClaim(claimName);
+        return val instanceof String s ? s : null;
     }
 
     public static String resolveSubject(Users user) {
@@ -274,17 +297,51 @@ public class JwtService {
         return user.getUsername();
     }
 
-    public Claims parseAndValidateToken(String token) {
+    public JWTClaimsSet parseAndValidateToken(String token) {
+        if (token == null || token.isBlank()) {
+            throw new CustomException(AuthResponseCode.AUTH_000108_INVALID_JWT_OR_ACCESS_TOKEN);
+        }
         try {
-            return jwtParser.parseSignedClaims(token).getPayload();
-        } catch (JwtException | IllegalArgumentException e) {
-            log.warn("Invalid JWT token: {}", e.getMessage());
+            // Strictly parses JWS (3-part compact serialization), rejecting JWE (5-part) and PlainJWT (alg=none)
+            SignedJWT signedJwt = SignedJWT.parse(token);
+            JWSVerifier verifier = resolveVerifier(signedJwt.getHeader());
+            if (!signedJwt.verify(verifier)) {
+                throw new CustomException(AuthResponseCode.AUTH_000108_INVALID_JWT_OR_ACCESS_TOKEN,
+                        "JWT signature verification failed");
+            }
+
+            JWTClaimsSet claims = signedJwt.getJWTClaimsSet();
+            Date now = new Date();
+            Date exp = claims.getExpirationTime();
+            if (exp == null || !exp.after(now)) {
+                throw new CustomException(AuthResponseCode.AUTH_000108_INVALID_JWT_OR_ACCESS_TOKEN,
+                        "JWT token expired or missing exp claim");
+            }
+            Date nbf = claims.getNotBeforeTime();
+            if (nbf != null && nbf.after(now)) {
+                throw new CustomException(AuthResponseCode.AUTH_000108_INVALID_JWT_OR_ACCESS_TOKEN,
+                        "JWT token not yet valid");
+            }
+            if (expectedIssuer != null && !expectedIssuer.equals(claims.getIssuer())) {
+                throw new CustomException(AuthResponseCode.AUTH_000108_INVALID_JWT_OR_ACCESS_TOKEN,
+                        "Invalid JWT issuer");
+            }
+            if (claims.getAudience() == null || !claims.getAudience().contains(expectedAudience)) {
+                throw new CustomException(AuthResponseCode.AUTH_000108_INVALID_JWT_OR_ACCESS_TOKEN,
+                        "Invalid JWT audience");
+            }
+            return claims;
+        } catch (CustomException e) {
+            log.warn("Invalid JWT token: {}", SanitizeUtil.forLog(e.getMessage()));
+            throw e;
+        } catch (ParseException | JOSEException | IllegalArgumentException e) {
+            log.warn("Invalid JWT token: {}", SanitizeUtil.forLog(e.getMessage()));
             throw new CustomException(AuthResponseCode.AUTH_000108_INVALID_JWT_OR_ACCESS_TOKEN, e);
         }
     }
 
-    public boolean isTokenType(Claims claims, String expectedTokenType) {
-        String tokenType = claims.get(CLAIM_TOKEN_TYPE, String.class);
+    public boolean isTokenType(JWTClaimsSet claims, String expectedTokenType) {
+        String tokenType = getStringClaim(claims, CLAIM_TOKEN_TYPE);
         return expectedTokenType.equalsIgnoreCase(tokenType);
     }
 

@@ -5,7 +5,7 @@
     <parent>
         <groupId>org.springframework.boot</groupId>
         <artifactId>spring-boot-starter-parent</artifactId>
-        <version>4.1.2</version>
+        <version>4.2.1</version>
         <relativePath/> <!-- lookup parent from repository -->
     </parent>
     <groupId>com.example</groupId>
@@ -15,7 +15,33 @@
     <description>Spring Boot Reactive IAM Microservice (WebFlux, R2DBC, Redis, Apache Kafka, FusionAuth)</description>
     <properties>
         <java.version>25</java.version>
+        <resilience4j.version>2.4.0</resilience4j.version>
+        <!-- Patch CVE-2026-150521 (affects jackson-databind <= 2.21.9) and latest 3.1.x patch -->
+        <jackson-2-bom.version>2.21.10</jackson-2-bom.version>
+        <jackson-bom.version>3.1.10</jackson-bom.version>
+        <!-- Security hardening in KryoDecoder (1.6.9/1.6.10) beyond Spring Boot 4.2.1's 1.6.8 -->
+        <logback.version>1.6.10</logback.version>
+        <!-- ByteBuf/bind-value leak fixes and SCRAM client 3.4 -->
+        <r2dbc-postgresql.version>1.1.4.RELEASE</r2dbc-postgresql.version>
+        <!-- Aligns with Testcontainers 2.0.5 managed by Spring Boot 4.2.1 -->
+        <testcontainers-redis-module.version>3.0.1</testcontainers-redis-module.version>
     </properties>
+    <dependencyManagement>
+        <dependencies>
+            <!-- Patch CVE-2026-106451 (HIGH), CVE-2026-106450 (MODERATE), CVE-2026-106449 (LOW) in kafka-clients transitive lz4-java 1.11.2 -->
+            <dependency>
+                <groupId>at.yawk.lz4</groupId>
+                <artifactId>lz4-java</artifactId>
+                <version>1.17.1</version>
+            </dependency>
+            <!-- Patch CVE-2026-93451, CVE-2026-93452, CVE-2026-108106 (HIGH) & CVE-2026-116590 (MODERATE) in kafka-clients transitive snappy-java 1.1.10.7 -->
+            <dependency>
+                <groupId>org.xerial.snappy</groupId>
+                <artifactId>snappy-java</artifactId>
+                <version>1.1.10.13</version>
+            </dependency>
+        </dependencies>
+    </dependencyManagement>
     <dependencies>
         <!--	Spring Data R2DBC	-->
         <dependency>
@@ -72,7 +98,7 @@
         <dependency>
             <groupId>org.wiremock</groupId>
             <artifactId>wiremock-standalone</artifactId>
-            <version>3.13.0</version>
+            <version>3.13.3</version>
             <scope>test</scope>
         </dependency>
         <dependency>
@@ -103,7 +129,7 @@
         <dependency>
             <groupId>io.projectreactor.tools</groupId>
             <artifactId>blockhound</artifactId>
-            <version>1.0.15.RELEASE</version>
+            <version>1.0.19.RELEASE</version>
             <scope>test</scope>
         </dependency>
         <!--    Validation    -->
@@ -115,7 +141,16 @@
         <dependency>
             <groupId>org.springdoc</groupId>
             <artifactId>springdoc-openapi-starter-webflux-ui</artifactId>
-            <version>3.2.0</version>
+            <version>3.3.1</version>
+        </dependency>
+        <!-- Jackson 2 (explicitly declared since springdoc 3.3.1 migrated to Jackson 3; app ObjectMapper uses Jackson 2) -->
+        <dependency>
+            <groupId>com.fasterxml.jackson.core</groupId>
+            <artifactId>jackson-databind</artifactId>
+        </dependency>
+        <dependency>
+            <groupId>com.fasterxml.jackson.datatype</groupId>
+            <artifactId>jackson-datatype-jsr310</artifactId>
         </dependency>
         <!--	Mail	-->
         <dependency>
@@ -149,23 +184,11 @@
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-data-redis-reactive</artifactId>
         </dependency>
-        <!-- JJWT Dependencies -->
+        <!-- Nimbus JOSE + JWT (replaces JJWT 0.13.0 which has unpatched CVE-2026-142242 / GHSA-j78m-9g88-c867) -->
         <dependency>
-            <groupId>io.jsonwebtoken</groupId>
-            <artifactId>jjwt-api</artifactId>
-            <version>0.13.0</version>
-        </dependency>
-        <dependency>
-            <groupId>io.jsonwebtoken</groupId>
-            <artifactId>jjwt-impl</artifactId>
-            <version>0.13.0</version>
-            <scope>runtime</scope>
-        </dependency>
-        <dependency>
-            <groupId>io.jsonwebtoken</groupId>
-            <artifactId>jjwt-jackson</artifactId>
-            <version>0.13.0</version>
-            <scope>runtime</scope>
+            <groupId>com.nimbusds</groupId>
+            <artifactId>nimbus-jose-jwt</artifactId>
+            <version>10.11.1</version>
         </dependency>
         <!-- Apache Kafka -->
         <dependency>
@@ -189,58 +212,42 @@
         <dependency>
             <groupId>io.github.resilience4j</groupId>
             <artifactId>resilience4j-circuitbreaker</artifactId>
-            <version>2.3.0</version>
+            <version>${resilience4j.version}</version>
         </dependency>
         <dependency>
             <groupId>io.github.resilience4j</groupId>
             <artifactId>resilience4j-retry</artifactId>
-            <version>2.3.0</version>
+            <version>${resilience4j.version}</version>
         </dependency>
         <dependency>
             <groupId>io.github.resilience4j</groupId>
             <artifactId>resilience4j-bulkhead</artifactId>
-            <version>2.3.0</version>
+            <version>${resilience4j.version}</version>
         </dependency>
         <dependency>
             <groupId>io.github.resilience4j</groupId>
             <artifactId>resilience4j-timelimiter</artifactId>
-            <version>2.3.0</version>
+            <version>${resilience4j.version}</version>
         </dependency>
         <dependency>
             <groupId>io.github.resilience4j</groupId>
             <artifactId>resilience4j-reactor</artifactId>
-            <version>2.3.0</version>
+            <version>${resilience4j.version}</version>
         </dependency>
         <dependency>
             <groupId>io.github.resilience4j</groupId>
             <artifactId>resilience4j-micrometer</artifactId>
-            <version>2.3.0</version>
+            <version>${resilience4j.version}</version>
         </dependency>
 
-        <!-- Observability & Monitoring: Actuator, Micrometer Tracing (OpenTelemetry + OTLP/Zipkin), Prometheus -->
+        <!-- Observability & Monitoring: Actuator, Micrometer Tracing (Brave + Zipkin), Prometheus -->
         <dependency>
             <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-actuator</artifactId>
         </dependency>
         <dependency>
             <groupId>org.springframework.boot</groupId>
-            <artifactId>spring-boot-micrometer-tracing-opentelemetry</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>io.micrometer</groupId>
-            <artifactId>micrometer-tracing-bridge-otel</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>io.opentelemetry</groupId>
-            <artifactId>opentelemetry-exporter-otlp</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>org.springframework.boot</groupId>
             <artifactId>spring-boot-starter-zipkin</artifactId>
-        </dependency>
-        <dependency>
-            <groupId>io.opentelemetry</groupId>
-            <artifactId>opentelemetry-exporter-zipkin</artifactId>
         </dependency>
         <dependency>
             <groupId>io.micrometer</groupId>

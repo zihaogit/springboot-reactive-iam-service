@@ -5,8 +5,7 @@ import com.example.springbootbasiclogin.service.auth.AuthCookieService;
 import com.example.springbootbasiclogin.service.auth.TokenService;
 import com.example.springbootbasiclogin.service.jwt.JwtService;
 import com.example.springbootbasiclogin.util.SanitizeUtil;
-import io.jsonwebtoken.Claims;
-import io.jsonwebtoken.JwtException;
+import com.nimbusds.jwt.JWTClaimsSet;
 import io.micrometer.core.instrument.MeterRegistry;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.beans.factory.ObjectProvider;
@@ -109,12 +108,12 @@ public class JwtAuthenticationWebFilter implements WebFilter {
             }
 
             try {
-                Claims claims = jwtService.parseAndValidateToken(token);
+                JWTClaimsSet claims = jwtService.parseAndValidateToken(token);
                 if (jwtService.isTokenType(claims, "ACCESS")) {
                     String subject = claims.getSubject();
-                    String username = claims.get(JwtService.CLAIM_USERNAME, String.class);
+                    String username = JwtService.getStringClaim(claims, JwtService.CLAIM_USERNAME);
                     Instant issuedAt = JwtService.extractIssuedAt(claims);
-                    String jti = claims.getId();
+                    String jti = claims.getJWTID();
                     List<String> roles = extractRoles(claims);
 
                     List<SimpleGrantedAuthority> authorities = roles.stream()
@@ -149,11 +148,11 @@ public class JwtAuthenticationWebFilter implements WebFilter {
                                         new UsernamePasswordAuthenticationToken(subject, null, authorities);
                                 Map<String, Object> details = new HashMap<>();
                                 details.put(JwtService.CLAIM_USERNAME, username != null ? username : subject);
-                                if (claims.get(JwtService.CLAIM_UID) != null) {
-                                    details.put(JwtService.CLAIM_UID, claims.get(JwtService.CLAIM_UID));
+                                if (claims.getClaim(JwtService.CLAIM_UID) != null) {
+                                    details.put(JwtService.CLAIM_UID, claims.getClaim(JwtService.CLAIM_UID));
                                 }
-                                if (claims.get(JwtService.CLAIM_FUSIONAUTH_ID) != null) {
-                                    details.put(JwtService.CLAIM_FUSIONAUTH_ID, claims.get(JwtService.CLAIM_FUSIONAUTH_ID));
+                                if (claims.getClaim(JwtService.CLAIM_FUSIONAUTH_ID) != null) {
+                                    details.put(JwtService.CLAIM_FUSIONAUTH_ID, claims.getClaim(JwtService.CLAIM_FUSIONAUTH_ID));
                                 }
                                 auth.setDetails(details);
 
@@ -164,7 +163,7 @@ public class JwtAuthenticationWebFilter implements WebFilter {
                                         .contextWrite(ReactiveSecurityContextHolder.withAuthentication(auth));
                             });
                 }
-            } catch (CustomException | JwtException | IllegalArgumentException e) {
+            } catch (CustomException | IllegalArgumentException e) {
                 log.warn("JWT authentication failed: {}", e.getMessage());
             }
         }
@@ -204,8 +203,8 @@ public class JwtAuthenticationWebFilter implements WebFilter {
         return false;
     }
 
-    private List<String> extractRoles(Claims claims) {
-        Object rolesObj = claims.get("roles");
+    private List<String> extractRoles(JWTClaimsSet claims) {
+        Object rolesObj = claims.getClaim("roles");
         if (rolesObj instanceof List<?> list) {
             return list.stream()
                     .filter(String.class::isInstance)
