@@ -1,6 +1,6 @@
 services:
   postgres:
-    image: postgres:17-alpine
+    image: postgres:17.12-alpine
     container_name: my_postgres
     env_file:
       - .env
@@ -15,7 +15,7 @@ services:
       retries: 5
 
   maildev:
-    image: maildev/maildev:latest
+    image: maildev/maildev:3.0.1
     container_name: my_maildev
     ports:
       - "1080:1080"
@@ -24,7 +24,7 @@ services:
       - maildev_data:/usr/src/app
 
   redis:
-    image: redis:7-alpine
+    image: redis:7.4.12-alpine
     container_name: my_redis
     ports:
       - "6379:6379"
@@ -38,7 +38,7 @@ services:
       retries: 5
 
   fusionauth:
-    image: fusionauth/fusionauth-app:latest
+    image: fusionauth/fusionauth-app:1.72.3
     container_name: my_fusionauth
     env_file:
       - .env
@@ -63,7 +63,7 @@ services:
     restart: unless-stopped
 
   kafka:
-    image: apache/kafka:latest
+    image: apache/kafka:4.4.0
     container_name: my_kafka
     ports:
       - "9092:9092"
@@ -85,7 +85,7 @@ services:
       - kafka_data:/var/lib/kafka/data
 
   kafka-ui:
-    image: provectuslabs/kafka-ui:latest
+    image: ghcr.io/kafbat/kafka-ui:v1.5.1
     container_name: my_kafka_ui
     ports:
       - "8085:8080"
@@ -96,7 +96,7 @@ services:
       KAFKA_CLUSTERS_0_BOOTSTRAPSERVERS: kafka:29092
 
   zipkin:
-    image: openzipkin/zipkin:latest
+    image: openzipkin/zipkin:3.6
     container_name: my_zipkin
     ports:
       - "9411:9411"
@@ -134,7 +134,7 @@ services:
         condition: service_started
 
   prometheus:
-    image: prom/prometheus:latest
+    image: prom/prometheus:v3.17.0
     container_name: my_prometheus
     command:
       - "--config.file=/etc/prometheus/prometheus.yml"
@@ -148,7 +148,7 @@ services:
       - "host.docker.internal:host-gateway"
 
   grafana:
-    image: grafana/grafana:latest
+    image: grafana/grafana:13.4.1
     container_name: my_grafana
     ports:
       - "3000:3000"
@@ -165,7 +165,7 @@ services:
       - zipkin
 
   dozzle:
-    image: amir20/dozzle:latest
+    image: amir20/dozzle:v11.6.7-alpine
     container_name: my_dozzle
     ports:
       - "8888:8080"

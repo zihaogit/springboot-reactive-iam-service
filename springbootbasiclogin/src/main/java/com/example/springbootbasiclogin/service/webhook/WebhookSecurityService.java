@@ -4,15 +4,16 @@ import com.example.springbootbasiclogin.config.ApplicationPropertiesConfig;
 import com.example.springbootbasiclogin.entity.ProcessedWebhookEvent;
 import com.example.springbootbasiclogin.repo.ProcessedWebhookEventRepository;
 import com.example.springbootbasiclogin.service.auth.LoginRateLimiterService;
-import io.jsonwebtoken.Claims;
-import io.jsonwebtoken.Jwts;
-import io.jsonwebtoken.security.Keys;
+import com.example.springbootbasiclogin.util.SanitizeUtil;
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.crypto.MACVerifier;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
 import lombok.extern.slf4j.Slf4j;
 import org.springframework.stereotype.Service;
 import reactor.core.publisher.Mono;
 
 import javax.crypto.Mac;
-import javax.crypto.SecretKey;
 import javax.crypto.spec.SecretKeySpec;
 import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
@@ -21,6 +22,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZonedDateTime;
 import java.util.Base64;
+import java.util.Date;
 
 /**
  * Webhook security controls: constant-time shared secret verification, JWT/HMAC signature verification,
@@ -99,15 +101,29 @@ public class WebhookSecurityService {
                 log.error("Webhook signing key length must be at least {} bytes", MIN_SIGNING_KEY_BYTES);
                 return false;
             }
-            SecretKey key = Keys.hmacShaKeyFor(keyBytes);
+            SignedJWT signedJwt = SignedJWT.parse(signatureJwt);
+            JWSAlgorithm alg = signedJwt.getHeader().getAlgorithm();
+            if (alg == null || !JWSAlgorithm.Family.HMAC_SHA.contains(alg)) {
+                log.warn("X-FusionAuth-Signature-JWT uses unsupported algorithm: {}", SanitizeUtil.forLog(String.valueOf(alg)));
+                return false;
+            }
+            if (!signedJwt.verify(new MACVerifier(keyBytes))) {
+                log.warn("X-FusionAuth-Signature-JWT signature verification failed");
+                return false;
+            }
 
-            Claims claims = Jwts.parser()
-                    .verifyWith(key)
-                    .build()
-                    .parseSignedClaims(signatureJwt)
-                    .getPayload();
+            JWTClaimsSet claims = signedJwt.getJWTClaimsSet();
+            Date now = new Date();
+            if (claims.getExpirationTime() != null && !claims.getExpirationTime().after(now)) {
+                log.warn("X-FusionAuth-Signature-JWT is expired");
+                return false;
+            }
+            if (claims.getNotBeforeTime() != null && claims.getNotBeforeTime().after(now)) {
+                log.warn("X-FusionAuth-Signature-JWT is not yet valid");
+                return false;
+            }
 
-            String claimHash = claims.get("request_body_sha256", String.class);
+            String claimHash = claims.getStringClaim("request_body_sha256");
             if (claimHash == null) {
                 log.warn("X-FusionAuth-Signature-JWT missing 'request_body_sha256' claim");
                 return false;

@@ -3,16 +3,23 @@ package com.example.springbootbasiclogin.service.jwt;
 import com.example.springbootbasiclogin.config.ApplicationPropertiesConfig;
 import com.example.springbootbasiclogin.entity.Users;
 import com.example.springbootbasiclogin.exception.CustomException;
-import io.jsonwebtoken.Claims;
-import io.jsonwebtoken.Jwts;
-import io.jsonwebtoken.security.Keys;
+import com.example.springbootbasiclogin.service.webhook.WebhookSecurityService;
+import com.nimbusds.jose.JWSAlgorithm;
+import com.nimbusds.jose.JWSHeader;
+import com.nimbusds.jose.crypto.MACSigner;
+import com.nimbusds.jwt.JWTClaimsSet;
+import com.nimbusds.jwt.SignedJWT;
 import org.junit.jupiter.api.Test;
 
 import java.nio.charset.StandardCharsets;
 import java.security.KeyPair;
 import java.security.KeyPairGenerator;
+import java.security.MessageDigest;
 import java.time.Duration;
+import java.time.Instant;
+import java.time.ZoneId;
 import java.util.Base64;
+import java.util.Date;
 import java.util.List;
 import java.util.Map;
 
@@ -50,10 +57,10 @@ class JwtServiceTest {
         Users user = sampleUser();
 
         String accessToken = jwtService.generateAccessToken(user, List.of("USER", "ADMIN"));
-        Claims claims = jwtService.parseAndValidateToken(accessToken);
+        JWTClaimsSet claims = jwtService.parseAndValidateToken(accessToken);
 
         assertThat(claims.getSubject()).isEqualTo("fa-user-uuid-1234");
-        assertThat(claims.getId()).isNotBlank();
+        assertThat(claims.getJWTID()).isNotBlank();
         assertThat(claims.getIssuer()).isEqualTo("iam-test-issuer");
         assertThat(claims.getAudience()).contains("iam-test-audience");
         assertThat(jwtService.isTokenType(claims, "ACCESS")).isTrue();
@@ -107,18 +114,64 @@ class JwtServiceTest {
     }
 
     @Test
-    void rejectsHmacAlgorithmConfusionWhenConfiguredForRs256() {
+    void rejectsHmacAlgorithmConfusionWhenConfiguredForRs256() throws Exception {
         ApplicationPropertiesConfig props = baseProps();
         JwtService rs256Service = new JwtService(props);
 
-        String forgedHs256 = Jwts.builder()
+        JWTClaimsSet forgedClaims = new JWTClaimsSet.Builder()
                 .subject("attacker")
                 .issuer("iam-test-issuer")
-                .audience().add("iam-test-audience").and()
-                .signWith(Keys.hmacShaKeyFor(props.getAuth().getJwt().getSecret().getBytes(StandardCharsets.UTF_8)))
-                .compact();
+                .audience("iam-test-audience")
+                .expirationTime(Date.from(Instant.now().plusSeconds(300)))
+                .build();
+        SignedJWT forgedJwt = new SignedJWT(new JWSHeader(JWSAlgorithm.HS256), forgedClaims);
+        forgedJwt.sign(new MACSigner(props.getAuth().getJwt().getSecret().getBytes(StandardCharsets.UTF_8)));
+        String forgedHs256 = forgedJwt.serialize();
 
         assertThatThrownBy(() -> rs256Service.parseAndValidateToken(forgedHs256))
                 .isInstanceOf(CustomException.class);
+    }
+
+    @Test
+    void rejectsUnsignedAndEncryptedJweTokens() {
+        JwtService rs256Service = new JwtService(baseProps());
+
+        String noneHeader = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString("{\"alg\":\"none\",\"typ\":\"JWT\"}".getBytes(StandardCharsets.UTF_8));
+        String nonePayload = Base64.getUrlEncoder().withoutPadding()
+                .encodeToString("{\"sub\":\"attacker\",\"iss\":\"iam-test-issuer\",\"aud\":\"iam-test-audience\"}".getBytes(StandardCharsets.UTF_8));
+        String unsignedJwt = noneHeader + "." + nonePayload + ".";
+
+        assertThatThrownBy(() -> rs256Service.parseAndValidateToken(unsignedJwt))
+                .isInstanceOf(CustomException.class);
+
+        String syntheticJwe = "eyJhbGciOiJSU0EtT0FFUCIsImVuYyI6IkEyNTZHQ00iLCJ6aXAiOiJERUYifQ.a.b.c.d";
+        assertThatThrownBy(() -> rs256Service.parseAndValidateToken(syntheticJwe))
+                .isInstanceOf(CustomException.class);
+    }
+
+    @Test
+    void verifiesWebhookJwtSignatureAndRejectsTamperedPayload() throws Exception {
+        String signingKey = "webhook-hmac-signing-key-at-least-32-bytes!";
+        ApplicationPropertiesConfig props = new ApplicationPropertiesConfig();
+        props.getAuth().getWebhook().setSignatureKey(signingKey);
+        WebhookSecurityService webhookSecurityService =
+                new WebhookSecurityService(props, null, null, ZoneId.of("UTC"));
+
+        String payload = "{\"event\":{\"id\":\"evt-1\",\"type\":\"user.update.complete\"}}";
+        String bodySha256 = Base64.getEncoder().encodeToString(
+                MessageDigest.getInstance("SHA-256").digest(payload.getBytes(StandardCharsets.UTF_8)));
+
+        JWTClaimsSet claims = new JWTClaimsSet.Builder()
+                .claim("request_body_sha256", bodySha256)
+                .expirationTime(Date.from(Instant.now().plusSeconds(300)))
+                .build();
+        SignedJWT signedJwt = new SignedJWT(new JWSHeader(JWSAlgorithm.HS256), claims);
+        signedJwt.sign(new MACSigner(signingKey.getBytes(StandardCharsets.UTF_8)));
+        String jwtSig = signedJwt.serialize();
+
+        assertThat(webhookSecurityService.verifyJwtSignature(payload, jwtSig)).isTrue();
+        assertThat(webhookSecurityService.verifyJwtSignature(payload + " ", jwtSig)).isFalse();
+        assertThat(webhookSecurityService.verifyJwtSignature(payload, jwtSig + "x")).isFalse();
     }
 }

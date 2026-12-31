@@ -24,7 +24,7 @@ spec:
           restartPolicy: OnFailure
           containers:
             - name: curl-trigger
-              image: curlimages/curl:8.10.1
+              image: curlimages/curl:8.24.0
               imagePullPolicy: IfNotPresent
               env:
                 - name: INTERNAL_JOB_TOKEN

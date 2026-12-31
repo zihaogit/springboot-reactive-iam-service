@@ -57,7 +57,7 @@ spec:
     spec:
       containers:
         - name: kafka
-          image: apache/kafka:3.9.0
+          image: apache/kafka:4.4.0
           imagePullPolicy: IfNotPresent
           ports:
             - containerPort: 9092
